@@ -2050,5 +2050,178 @@ def test_formula_consensus_leak_free_and_safe_json(tmp_path: Path) -> None:
             assert it["max_twin_date"] < "2026-11-27"
 
 
+def test_app_password_disabled_when_unset_or_blank(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """When APP_PASSWORD is unset or whitespace-only, auth lock is disabled and all routes work normally."""
+    app = create_app(data_dir=tmp_path / "auth_disabled")
+    with TestClient(app) as c:
+        monkeypatch.delenv("APP_PASSWORD", raising=False)
+        st = c.get("/api/auth/status")
+        assert st.status_code == 200
+        assert set(st.json().keys()) == {"auth_enabled", "authenticated"}
+        assert st.json() == {"auth_enabled": False, "authenticated": True}
+        assert c.get("/api/schema").status_code == 200
+
+        # Whitespace-only APP_PASSWORD must also be treated as disabled
+        monkeypatch.setenv("APP_PASSWORD", "   \t  ")
+        st_blank = c.get("/api/auth/status")
+        assert st_blank.status_code == 200
+        assert st_blank.json() == {"auth_enabled": False, "authenticated": True}
+        assert c.get("/api/profiles").status_code == 200
+
+
+def test_app_password_gate_health_open_api_401_rtl_login_and_bearer(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """
+    When APP_PASSWORD is set:
+      - GET /api/health and /api/auth/* remain open (200) and never leak APP_PASSWORD.
+      - All other /api/* routes return 401 without valid cookie or Bearer token.
+      - Authorization: Bearer <APP_PASSWORD> unlocks /api/* while wrong Bearer returns 401.
+      - Web pages and static assets (/, /index.html, /assets/*) return Persian RTL login HTML with Cache-Control: no-store.
+    """
+    import uuid
+
+    runtime_secret = f"dyn-gate-{uuid.uuid4().hex}"
+    monkeypatch.setenv("APP_PASSWORD", f"  {runtime_secret}  ")
+
+    app = create_app(data_dir=tmp_path / "auth_gate")
+    with TestClient(app) as c:
+        # 1. GET /api/health remains open for Railway healthcheck and never leaks secret
+        r_health = c.get("/api/health")
+        assert r_health.status_code == 200
+        assert r_health.json()["ok"] is True
+        assert runtime_secret not in r_health.text
+
+        # 2. GET /api/auth/status returns ONLY auth_enabled and authenticated (never leaks secret)
+        r_status = c.get("/api/auth/status")
+        assert r_status.status_code == 200
+        assert r_status.headers.get("cache-control") == "no-store"
+        assert runtime_secret not in r_status.text
+        assert set(r_status.json().keys()) == {"auth_enabled", "authenticated"}
+        assert r_status.json() == {"auth_enabled": True, "authenticated": False}
+
+        # 3. Protected /api/* routes return 401 without credentials
+        for protected_path in ("/api/schema", "/api/profiles", "/api/priority-chains", "/api/kalshi/status"):
+            r_blocked = c.get(protected_path)
+            assert r_blocked.status_code == 401
+            assert runtime_secret not in r_blocked.text
+
+        # 4. Wrong Bearer token -> 401; exact Bearer token -> 200
+        r_bad_bearer = c.get("/api/schema", headers={"Authorization": f"Bearer wrong-{uuid.uuid4().hex}"})
+        assert r_bad_bearer.status_code == 401
+
+        r_good_bearer = c.get("/api/schema", headers={"Authorization": f"Bearer {runtime_secret}"})
+        assert r_good_bearer.status_code == 200
+        assert r_good_bearer.json()["columns_count"] == 94
+
+        # 5. Root page / and static asset paths serve the Persian RTL login HTML (not the SPA bundle)
+        for web_path in ("/", "/index.html", "/assets/index.js"):
+            r_page = c.get(web_path)
+            assert r_page.status_code == 200
+            assert "text/html" in r_page.headers.get("content-type", "")
+            assert r_page.headers.get("cache-control") == "no-store"
+            assert 'dir="rtl"' in r_page.text
+            assert 'lang="fa"' in r_page.text
+            assert "GOLD-FILTER-PRIORITY" in r_page.text
+            assert "gfp-password-input" in r_page.text
+            assert "gfp-toggle-pw-btn" in r_page.text
+            assert "/api/auth/login" in r_page.text
+            assert '<div id="root">' not in r_page.text
+            assert runtime_secret not in r_page.text
+
+
+def test_app_password_login_30d_httponly_cookie_rotation_restart_and_logout(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """
+    Verify wrong password rejection (401), successful login with 30-day HttpOnly SameSite=lax
+    (and Secure on HTTPS) `gold_fp_auth` HMAC cookie, survival across container restart,
+    instant invalidation when APP_PASSWORD changes, and cookie removal on logout.
+    """
+    import uuid
+
+    secret_v1 = f"dyn-v1-{uuid.uuid4().hex}"
+    secret_v2 = f"dyn-v2-{uuid.uuid4().hex}"
+    monkeypatch.setenv("APP_PASSWORD", secret_v1)
+
+    data_dir = tmp_path / "auth_lifecycle"
+    app = create_app(data_dir=data_dir)
+    with TestClient(app) as c:
+        # 1. Wrong password -> 401 with Persian error message and no auth cookie
+        r_wrong = c.post("/api/auth/login", json={"password": f"wrong-{uuid.uuid4().hex}"})
+        assert r_wrong.status_code == 401
+        assert "رمز عبور" in r_wrong.json()["detail"]
+        assert "gold_fp_auth" not in r_wrong.cookies
+        assert secret_v1 not in r_wrong.text
+
+        # 2. Verify Secure flag is included when behind HTTPS proxy (X-Forwarded-Proto: https)
+        r_https_login = c.post(
+            "/api/auth/login",
+            json={"password": secret_v1},
+            headers={"X-Forwarded-Proto": "https"},
+        )
+        assert r_https_login.status_code == 200
+        https_set_cookie = r_https_login.headers.get("set-cookie", "")
+        assert "gold_fp_auth=" in https_set_cookie
+        assert "HttpOnly" in https_set_cookie
+        assert "Max-Age=2592000" in https_set_cookie
+        assert "SameSite=lax" in https_set_cookie
+        assert "Secure" in https_set_cookie
+        assert secret_v1 not in https_set_cookie
+
+        # Clear client cookies and perform standard HTTP TestClient login for session flow checks
+        c.cookies.clear()
+        r_login = c.post("/api/auth/login", json={"password": secret_v1})
+        assert r_login.status_code == 200
+        set_cookie_hdr = r_login.headers.get("set-cookie", "")
+        assert "gold_fp_auth=" in set_cookie_hdr
+        assert "HttpOnly" in set_cookie_hdr
+        assert "Max-Age=2592000" in set_cookie_hdr
+        assert "SameSite=lax" in set_cookie_hdr
+        assert secret_v1 not in set_cookie_hdr
+        issued_cookie = r_login.cookies.get("gold_fp_auth")
+        assert issued_cookie and len(issued_cookie) == 64
+
+        # 3. Authenticated requests now succeed on /api/auth/status, /api/schema, and / (serves SPA instead of login form)
+        st_authed = c.get("/api/auth/status")
+        assert st_authed.status_code == 200
+        assert set(st_authed.json().keys()) == {"auth_enabled", "authenticated"}
+        assert st_authed.json() == {"auth_enabled": True, "authenticated": True}
+        assert c.get("/api/schema").status_code == 200
+
+        r_spa = c.get("/")
+        assert r_spa.status_code == 200
+        assert "gfp-login-form" not in r_spa.text
+
+        # 4. Container restart resilience: a brand-new FastAPI app instance with the same APP_PASSWORD accepts the cookie
+        restarted_app = create_app(data_dir=data_dir)
+        with TestClient(restarted_app) as c_restarted:
+            c_restarted.cookies.set("gold_fp_auth", issued_cookie)
+            assert c_restarted.get("/api/auth/status").json() == {
+                "auth_enabled": True,
+                "authenticated": True,
+            }
+            assert c_restarted.get("/api/schema").status_code == 200
+
+        # 5. Dynamic APP_PASSWORD rotation: changing APP_PASSWORD immediately invalidates existing cookies
+        monkeypatch.setenv("APP_PASSWORD", secret_v2)
+        assert c.get("/api/auth/status").json() == {"auth_enabled": True, "authenticated": False}
+        assert c.get("/api/schema").status_code == 401
+        assert "gfp-login-form" in c.get("/").text
+
+        # Restore secret_v1 -> existing cookie works again, then test POST /api/auth/logout
+        monkeypatch.setenv("APP_PASSWORD", secret_v1)
+        assert c.get("/api/schema").status_code == 200
+
+        r_logout = c.post("/api/auth/logout")
+        assert r_logout.status_code == 200
+        assert r_logout.json()["authenticated"] is False
+        assert c.get("/api/auth/status").json() == {"auth_enabled": True, "authenticated": False}
+        assert c.get("/api/schema").status_code == 401
+        assert "gfp-login-form" in c.get("/").text
+
+
 
 

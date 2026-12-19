@@ -31,6 +31,9 @@ async function requestJson<T>(url: string, init?: RequestInit): Promise<T> {
     },
   });
   const data = await res.json().catch(() => null);
+  if (res.status === 401 && data && data.auth_locked === true && typeof window !== 'undefined') {
+    window.location.reload();
+  }
   if (!res.ok || (data && data.ok === false)) {
     const msg = (data && (data.detail || data.message)) || `خطای ارتباط با سرور (${res.status})`;
     throw new Error(msg);
@@ -39,6 +42,23 @@ async function requestJson<T>(url: string, init?: RequestInit): Promise<T> {
 }
 
 export const api = {
+  getAuthStatus(): Promise<{
+    auth_enabled: boolean;
+    authenticated: boolean;
+  }> {
+    return requestJson('/api/auth/status');
+  },
+
+  logout(): Promise<{
+    ok: boolean;
+    authenticated: boolean;
+    message?: string;
+  }> {
+    return requestJson('/api/auth/logout', {
+      method: 'POST',
+    });
+  },
+
   getSchema(): Promise<{
     ok: boolean;
     columns_count: number;

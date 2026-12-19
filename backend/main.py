@@ -2,6 +2,8 @@
 from __future__ import annotations
 
 import datetime
+import hashlib
+import hmac
 import json
 import os
 from pathlib import Path
@@ -10,7 +12,7 @@ from typing import Any, Dict, List, Optional
 import duckdb
 from fastapi import FastAPI, File, Form, HTTPException, Query, Request, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import FileResponse, Response
+from fastapi.responses import FileResponse, HTMLResponse, Response
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
@@ -30,6 +32,353 @@ from .kalshi_client import KalshiTradingManager
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
 FRONTEND_DIST = PROJECT_ROOT / "frontend" / "dist"
+
+AUTH_COOKIE_NAME = "gold_fp_auth"
+AUTH_COOKIE_MAX_AGE = 2592000  # 30 days in seconds
+_AUTH_HMAC_CONTEXT = b"gold-filter-priority:auth-cookie:v1"
+
+
+def _get_app_password() -> str:
+    """Dynamically read APP_PASSWORD on every request without caching or hardcoding."""
+    return os.environ.get("APP_PASSWORD", "").strip()
+
+
+def _derive_auth_cookie_token(app_password: str) -> str:
+    """Derive deterministic HMAC-SHA256 session token from APP_PASSWORD."""
+    return hmac.new(
+        app_password.encode("utf-8"),
+        _AUTH_HMAC_CONTEXT,
+        hashlib.sha256,
+    ).hexdigest()
+
+
+def _is_https_request(req: Request) -> bool:
+    """Detect direct HTTPS or reverse-proxy HTTPS (e.g., Railway X-Forwarded-Proto)."""
+    if req.url.scheme.lower() == "https":
+        return True
+    forwarded_proto = req.headers.get("x-forwarded-proto", "")
+    first_proto = forwarded_proto.split(",")[0].strip().lower()
+    return first_proto == "https"
+
+
+def _is_request_authenticated(req: Request, app_password: str) -> bool:
+    """Validate gold_fp_auth HMAC cookie or Authorization: Bearer <APP_PASSWORD> header."""
+    if not app_password:
+        return True
+
+    expected_token = _derive_auth_cookie_token(app_password)
+    cookie_val = req.cookies.get(AUTH_COOKIE_NAME, "")
+    if cookie_val and hmac.compare_digest(
+        cookie_val.encode("utf-8"), expected_token.encode("utf-8")
+    ):
+        return True
+
+    auth_header = req.headers.get("authorization", "")
+    if len(auth_header) > 7 and auth_header[:7].lower() == "bearer ":
+        bearer_val = auth_header[7:].strip()
+        if bearer_val and hmac.compare_digest(
+            bearer_val.encode("utf-8"), app_password.encode("utf-8")
+        ):
+            return True
+
+    return False
+
+
+_LOGIN_PAGE_HTML = """<!DOCTYPE html>
+<html lang="fa" dir="rtl">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>ورود امن · GOLD-FILTER-PRIORITY</title>
+  <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 28 28'%3E%3Crect x='1' y='1' width='26' height='26' rx='6' fill='%23FEF3C7' stroke='%23D97706' stroke-width='1.5'/%3E%3Ccircle cx='14' cy='14' r='5' fill='%23D97706'/%3E%3C/svg%3E" />
+  <style>
+    *, *::before, *::after { box-sizing: border-box; }
+    body {
+      margin: 0;
+      min-height: 100dvh;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      padding: 1.25rem;
+      font-family: system-ui, -apple-system, "Segoe UI", Tahoma, sans-serif;
+      background:
+        radial-gradient(circle at 18% 15%, rgba(251, 191, 36, 0.20), transparent 42%),
+        radial-gradient(circle at 85% 82%, rgba(14, 165, 233, 0.12), transparent 45%),
+        linear-gradient(180deg, #FFFBEB 0%, #F8FAFC 55%, #F1F5F9 100%);
+      color: #0F172A;
+    }
+    .card {
+      width: 100%;
+      max-width: 420px;
+      background: #FFFFFF;
+      border: 1px solid #FCD34D;
+      border-radius: 18px;
+      box-shadow: 0 18px 42px -14px rgba(180, 83, 9, 0.16), 0 4px 14px -4px rgba(15, 23, 42, 0.06);
+      overflow: hidden;
+    }
+    .gold-bar {
+      height: 5px;
+      background: linear-gradient(90deg, #F59E0B 0%, #FBBF24 50%, #D97706 100%);
+    }
+    .card-body {
+      padding: 1.75rem 1.6rem 1.6rem;
+    }
+    .brand-row {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 0.75rem;
+      margin-bottom: 1rem;
+    }
+    .brand-left {
+      display: flex;
+      align-items: center;
+      gap: 0.6rem;
+      direction: ltr;
+    }
+    .brand-title {
+      font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+      font-weight: 800;
+      font-size: 0.98rem;
+      letter-spacing: -0.02em;
+      color: #0F172A;
+    }
+    .lock-pill {
+      display: inline-flex;
+      align-items: center;
+      gap: 0.3rem;
+      padding: 0.25rem 0.6rem;
+      border-radius: 999px;
+      background: #FEF3C7;
+      border: 1px solid #F59E0B;
+      color: #92400E;
+      font-size: 0.72rem;
+      font-weight: 700;
+      white-space: nowrap;
+    }
+    h1 {
+      margin: 0 0 0.4rem;
+      font-size: 1.15rem;
+      font-weight: 800;
+      color: #0F172A;
+    }
+    .subtitle {
+      margin: 0 0 1.25rem;
+      font-size: 0.8rem;
+      line-height: 1.65;
+      color: #475569;
+    }
+    label {
+      display: block;
+      font-size: 0.78rem;
+      font-weight: 700;
+      color: #334155;
+      margin-bottom: 0.45rem;
+    }
+    .pw-wrap {
+      position: relative;
+      display: flex;
+      align-items: center;
+    }
+    .pw-input {
+      width: 100%;
+      height: 44px;
+      border-radius: 10px;
+      border: 1.5px solid #CBD5E1;
+      background: #F8FAFC;
+      padding: 0 0.85rem 0 4.6rem;
+      font-size: 0.92rem;
+      color: #0F172A;
+      direction: ltr;
+      text-align: left;
+      transition: border-color 0.15s, background-color 0.15s, box-shadow 0.15s;
+    }
+    .pw-input:focus {
+      outline: none;
+      background: #FFFFFF;
+      border-color: #D97706;
+      box-shadow: 0 0 0 3px rgba(245, 158, 11, 0.2);
+    }
+    .toggle-btn {
+      position: absolute;
+      left: 6px;
+      height: 32px;
+      padding: 0 0.6rem;
+      border-radius: 7px;
+      border: 1px solid #E2E8F0;
+      background: #FFFFFF;
+      color: #475569;
+      font-size: 0.72rem;
+      font-weight: 700;
+      cursor: pointer;
+      transition: background-color 0.15s, color 0.15s;
+    }
+    .toggle-btn:hover {
+      background: #FEF3C7;
+      color: #92400E;
+      border-color: #FCD34D;
+    }
+    .error-box {
+      display: none;
+      margin-top: 0.85rem;
+      padding: 0.65rem 0.8rem;
+      border-radius: 10px;
+      background: #FFF1F2;
+      border: 1px solid #FDA4AF;
+      color: #9F1239;
+      font-size: 0.78rem;
+      font-weight: 700;
+      line-height: 1.55;
+    }
+    .error-box.visible {
+      display: block;
+    }
+    .submit-btn {
+      margin-top: 1.1rem;
+      width: 100%;
+      height: 44px;
+      border: 1px solid #B45309;
+      border-radius: 10px;
+      background: linear-gradient(135deg, #F59E0B 0%, #D97706 100%);
+      color: #FFFFFF;
+      font-size: 0.9rem;
+      font-weight: 800;
+      cursor: pointer;
+      box-shadow: 0 6px 16px -4px rgba(217, 119, 6, 0.45);
+      transition: filter 0.15s, transform 0.08s;
+    }
+    .submit-btn:hover { filter: brightness(1.04); }
+    .submit-btn:active { transform: translateY(1px); }
+    .submit-btn:disabled {
+      opacity: 0.65;
+      cursor: not-allowed;
+    }
+    .footer-note {
+      margin-top: 1.1rem;
+      padding-top: 0.85rem;
+      border-top: 1px solid #F1F5F9;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      font-size: 0.7rem;
+      color: #64748B;
+    }
+  </style>
+</head>
+<body>
+  <main class="card">
+    <div class="gold-bar"></div>
+    <div class="card-body">
+      <div class="brand-row">
+        <span class="lock-pill">🔒 قفل امنیتی فعال</span>
+        <div class="brand-left">
+          <svg width="28" height="28" viewBox="0 0 28 28" fill="none" aria-hidden="true">
+            <rect x="1" y="1" width="26" height="26" rx="6" fill="#FEF3C7" stroke="#D97706" stroke-width="1.4" />
+            <path d="M5 7h18l-6.5 7.5v5.5l-5 2v-7.5L5 7z" stroke="#B45309" fill="#FDE68A" stroke-width="1.6" stroke-linejoin="round" />
+            <circle cx="20.5" cy="19.5" r="2.4" fill="#0284C7" />
+          </svg>
+          <span class="brand-title">GOLD-FILTER-PRIORITY</span>
+        </div>
+      </div>
+
+      <h1>ورود به سامانه تحلیل اولویت طلا</h1>
+      <p class="subtitle">
+        موتور ۹۴ ستونی فیلتر اولویت اکسل و تابلوی ارزش منصفانه استرایک ۱۷:۰۰ کالشی. برای ادامه، رمز عبور سامانه را وارد کنید.
+      </p>
+
+      <form id="gfp-login-form" autocomplete="on">
+        <label for="gfp-password-input">رمز عبور برنامه</label>
+        <div class="pw-wrap">
+          <input
+            id="gfp-password-input"
+            name="password"
+            type="password"
+            class="pw-input"
+            placeholder="••••••••••••"
+            autocomplete="current-password"
+            required
+            autofocus
+          />
+          <button
+            id="gfp-toggle-pw-btn"
+            type="button"
+            class="toggle-btn"
+            aria-label="نمایش یا مخفی کردن رمز عبور"
+          >نمایش</button>
+        </div>
+
+        <div id="gfp-login-error" class="error-box" role="alert"></div>
+
+        <button id="gfp-login-submit" type="submit" class="submit-btn">
+          ورود به داشبورد
+        </button>
+      </form>
+
+      <div class="footer-note">
+        <span>نشست امن ۳۰ روزه (HttpOnly · HMAC-SHA256)</span>
+        <span dir="ltr">Zero External Coupling</span>
+      </div>
+    </div>
+  </main>
+
+  <script>
+    (function () {
+      var form = document.getElementById('gfp-login-form');
+      var input = document.getElementById('gfp-password-input');
+      var toggleBtn = document.getElementById('gfp-toggle-pw-btn');
+      var errBox = document.getElementById('gfp-login-error');
+      var submitBtn = document.getElementById('gfp-login-submit');
+
+      toggleBtn.addEventListener('click', function () {
+        var isHidden = input.type === 'password';
+        input.type = isHidden ? 'text' : 'password';
+        toggleBtn.textContent = isHidden ? 'مخفی' : 'نمایش';
+        input.focus();
+      });
+
+      function showError(msg) {
+        errBox.textContent = msg;
+        errBox.classList.add('visible');
+      }
+
+      form.addEventListener('submit', async function (e) {
+        e.preventDefault();
+        errBox.classList.remove('visible');
+        var password = input.value || '';
+        if (!password) {
+          showError('لطفاً رمز عبور را وارد کنید.');
+          input.focus();
+          return;
+        }
+        submitBtn.disabled = true;
+        submitBtn.textContent = 'در حال بررسی رمز عبور...';
+        try {
+          var res = await fetch('/api/auth/login', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            credentials: 'same-origin',
+            body: JSON.stringify({ password: password })
+          });
+          var data = null;
+          try { data = await res.json(); } catch (_) {}
+          if (res.ok && data && data.ok !== false) {
+            window.location.replace(window.location.pathname + window.location.search);
+            return;
+          }
+          showError((data && data.detail) || 'رمز عبور واردشده اشتباه است. لطفاً دوباره تلاش کنید.');
+          input.select();
+        } catch (_) {
+          showError('خطا در برقراری ارتباط با سرور. لطفاً دوباره تلاش کنید.');
+        } finally {
+          submitBtn.disabled = false;
+          submitBtn.textContent = 'ورود به داشبورد';
+        }
+      });
+    })();
+  </script>
+</body>
+</html>
+"""
 
 
 # ---- Pydantic Request Models ----
@@ -283,6 +632,43 @@ def create_app(data_dir: Optional[Path] = None) -> FastAPI:
         allow_headers=["*"],
     )
 
+    @app.middleware("http")
+    async def app_password_auth_middleware(req: Request, call_next):
+        app_password = _get_app_password()
+        if not app_password:
+            return await call_next(req)
+
+        norm_path = req.url.path.rstrip("/") or "/"
+        is_open_health = norm_path == "/api/health" and req.method in ("GET", "HEAD")
+        is_open_auth = norm_path in ("/api/auth/login", "/api/auth/logout", "/api/auth/status")
+
+        if is_open_health or is_open_auth:
+            return await call_next(req)
+
+        if _is_request_authenticated(req, app_password):
+            resp = await call_next(req)
+            if norm_path in ("/", "/index.html"):
+                resp.headers["Cache-Control"] = "no-store"
+            return resp
+
+        if norm_path == "/api" or norm_path.startswith("/api/"):
+            return SafeJSONResponse(
+                status_code=401,
+                content={
+                    "ok": False,
+                    "auth_locked": True,
+                    "authenticated": False,
+                    "detail": "دسترسی غیرمجاز — لطفاً ابتدا رمز عبور برنامه را وارد کنید.",
+                },
+                headers={"Cache-Control": "no-store"},
+            )
+
+        return HTMLResponse(
+            content=_LOGIN_PAGE_HTML,
+            status_code=200,
+            headers={"Cache-Control": "no-store"},
+        )
+
     @app.exception_handler(Exception)
     async def global_exception_handler(_req: Request, exc: Exception) -> SafeJSONResponse:
         if isinstance(exc, HTTPException):
@@ -307,6 +693,98 @@ def create_app(data_dir: Optional[Path] = None) -> FastAPI:
                 ),
             )
         return prof, pq_path
+
+    # ---- App Password Auth Lock Endpoints ----
+    @app.get("/api/auth/status")
+    def api_auth_status(req: Request) -> SafeJSONResponse:
+        app_password = _get_app_password()
+        return SafeJSONResponse(
+            content={
+                "auth_enabled": bool(app_password),
+                "authenticated": _is_request_authenticated(req, app_password),
+            },
+            headers={"Cache-Control": "no-store"},
+        )
+
+    @app.post("/api/auth/login")
+    async def api_auth_login(req: Request) -> SafeJSONResponse:
+        app_password = _get_app_password()
+        if not app_password:
+            return SafeJSONResponse(
+                content={"ok": True, "auth_enabled": False, "authenticated": True},
+                headers={"Cache-Control": "no-store"},
+            )
+
+        submitted_password = ""
+        ctype = (req.headers.get("content-type") or "").lower()
+        try:
+            if "application/x-www-form-urlencoded" in ctype or "multipart/form-data" in ctype:
+                form_data = await req.form()
+                raw_pw = form_data.get("password")
+                submitted_password = str(raw_pw) if raw_pw is not None else ""
+            else:
+                body = await req.json()
+                if isinstance(body, dict) and body.get("password") is not None:
+                    submitted_password = str(body.get("password"))
+        except Exception:
+            submitted_password = ""
+
+        is_valid = bool(submitted_password) and hmac.compare_digest(
+            submitted_password.encode("utf-8"),
+            app_password.encode("utf-8"),
+        )
+        if not is_valid:
+            return SafeJSONResponse(
+                status_code=401,
+                content={
+                    "ok": False,
+                    "authenticated": False,
+                    "detail": "رمز عبور واردشده اشتباه است. لطفاً دوباره تلاش کنید.",
+                },
+                headers={"Cache-Control": "no-store"},
+            )
+
+        token = _derive_auth_cookie_token(app_password)
+        is_https = _is_https_request(req)
+        resp = SafeJSONResponse(
+            content={
+                "ok": True,
+                "auth_enabled": True,
+                "authenticated": True,
+                "message": "ورود با موفقیت انجام شد.",
+            },
+            headers={"Cache-Control": "no-store"},
+        )
+        resp.set_cookie(
+            key=AUTH_COOKIE_NAME,
+            value=token,
+            max_age=AUTH_COOKIE_MAX_AGE,
+            httponly=True,
+            samesite="lax",
+            secure=is_https,
+            path="/",
+        )
+        return resp
+
+    @app.post("/api/auth/logout")
+    def api_auth_logout(req: Request) -> SafeJSONResponse:
+        is_https = _is_https_request(req)
+        resp = SafeJSONResponse(
+            content={
+                "ok": True,
+                "authenticated": False,
+                "message": "خروج با موفقیت انجام شد.",
+            },
+            headers={"Cache-Control": "no-store"},
+        )
+        resp.delete_cookie(
+            key=AUTH_COOKIE_NAME,
+            path="/",
+            httponly=True,
+            samesite="lax",
+            secure=is_https,
+        )
+        return resp
 
     # ---- Health & Schema ----
     @app.get("/api/health")

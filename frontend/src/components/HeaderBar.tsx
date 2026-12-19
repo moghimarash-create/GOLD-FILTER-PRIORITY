@@ -31,6 +31,9 @@ interface Props {
   activeProfile: DatasetProfile | null;
   audit: DatasetAudit | null;
   activeChain: PriorityChain | null;
+  authEnabled?: boolean;
+  onLogout?: () => void;
+  isLoggingOut?: boolean;
 }
 
 const PriorityFunnelLogo: React.FC = () => (
@@ -56,6 +59,9 @@ export const HeaderBar: React.FC<Props> = ({
   activeProfile,
   audit,
   activeChain,
+  authEnabled = false,
+  onLogout,
+  isLoggingOut = false,
 }) => {
   const fileRef = useRef<HTMLInputElement | null>(null);
   const { allExpanded, toggleAllBoxes } = useCollapsibleGlobal();
@@ -328,6 +334,21 @@ export const HeaderBar: React.FC<Props> = ({
               </span>
               <ExternalLink className="h-3 w-3 text-emerald-600" />
             </a>
+          )}
+
+          {/* Conditional App Password Logout Button (Shown Only When APP_PASSWORD Is Active) */}
+          {authEnabled && onLogout && (
+            <button
+              id="logout-header-btn"
+              data-testid="logout-header-btn"
+              type="button"
+              onClick={onLogout}
+              disabled={isLoggingOut}
+              title="خروج امن و قفل مجدد برنامه"
+              className="h-8 px-2.5 rounded-md text-xs font-bold border border-amber-300 bg-amber-50 hover:bg-amber-100 text-amber-950 flex items-center gap-1 transition whitespace-nowrap disabled:opacity-50"
+            >
+              <span>{isLoggingOut ? '...' : '🔒 خروج'}</span>
+            </button>
           )}
         </div>
 

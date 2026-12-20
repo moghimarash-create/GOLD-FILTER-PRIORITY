@@ -445,6 +445,8 @@ class ManualDayQueryRequest(BaseModel):
     strike_step: float = 10.0
     custom_strike: Optional[float] = None
     timeframe: str = "daily"
+    consensus_sizing_enabled: bool = True
+    simulator_market_cents: Optional[float] = None
 
 
 class AutoRunRequest(BaseModel):
@@ -462,6 +464,8 @@ class AutoRunRequest(BaseModel):
     strike_step: float = 10.0
     custom_strike: Optional[float] = None
     timeframe: str = "daily"
+    consensus_sizing_enabled: bool = True
+    simulator_market_cents: Optional[float] = None
 
 
 class WeeklyScheduleRequest(BaseModel):
@@ -508,6 +512,7 @@ class WorkbenchQueryRequest(BaseModel):
     strike_step: float = 10.0
     custom_strike: Optional[float] = None
     timeframe: str = "daily"
+    consensus_sizing_enabled: bool = True
 
 
 class ScannerRequest(BaseModel):
@@ -1392,6 +1397,8 @@ def create_app(data_dir: Optional[Path] = None) -> FastAPI:
     @app.post("/api/manual/query")
     def api_manual_day_query(payload: ManualDayQueryRequest) -> Dict[str, Any]:
         prof, pq_path = _resolve_active_parquet(payload.profile_id)
+        chains_state = storage.load_chains_state(timeframe=payload.timeframe)
+        k_st = kalshi_manager.get_public_status()
         res = smart_engine.query_manual_day(
             profile_id=prof["id"],
             parquet_path=pq_path,
@@ -1411,6 +1418,11 @@ def create_app(data_dir: Optional[Path] = None) -> FastAPI:
             strike_step=payload.strike_step,
             custom_strike=payload.custom_strike,
             timeframe=payload.timeframe,
+            reference_chains=chains_state["chains"],
+            consensus_sizing_enabled=payload.consensus_sizing_enabled,
+            simulator_market_cents=payload.simulator_market_cents,
+            max_order_usd=float(k_st["max_order_usd"]),
+            bankroll_usd=float(k_st["paper_available_usd"]),
         )
         return {"ok": True, "profile_id": prof["id"], **res}
 
@@ -1443,6 +1455,7 @@ def create_app(data_dir: Optional[Path] = None) -> FastAPI:
         max_c = payload.max_cap if payload.max_cap is not None else target_chain.get("max_cap")
         ord_m = payload.order_mode or target_chain.get("order_mode", "priority")
         badge = payload.method_badge or target_chain.get("method_badge", "GOLD-WEEKLY-90+")
+        k_st = kalshi_manager.get_public_status()
 
         res = smart_engine.run_auto_for_target(
             profile_id=prof["id"],
@@ -1463,6 +1476,10 @@ def create_app(data_dir: Optional[Path] = None) -> FastAPI:
             timeframe=payload.timeframe,
             reference_chains=chains_state["chains"],
             ensemble_id=ens_id,
+            consensus_sizing_enabled=payload.consensus_sizing_enabled,
+            simulator_market_cents=payload.simulator_market_cents,
+            max_order_usd=float(k_st["max_order_usd"]),
+            bankroll_usd=float(k_st["paper_available_usd"]),
         )
         return {"ok": True, "profile_id": prof["id"], **res}
 
@@ -1609,6 +1626,7 @@ def create_app(data_dir: Optional[Path] = None) -> FastAPI:
         execution_mode: str = Query(default="dry_run"),
         source_mode: str = Query(default="auto"),
         timeframe: str = Query(default="daily"),
+        consensus_sizing_enabled: bool = Query(default=True),
         force_refresh: bool = Query(default=False),
         q: Optional[str] = Query(default=None),
     ) -> Dict[str, Any]:
@@ -1634,11 +1652,20 @@ def create_app(data_dir: Optional[Path] = None) -> FastAPI:
         eff_exec_mode = str(extra.get("execution_mode") or execution_mode or "dry_run")
         eff_source = str(extra.get("source_mode") or source_mode or "auto").lower()
         eff_timeframe = "weekly" if str(extra.get("timeframe") or timeframe or "daily").strip().lower() == "weekly" else "daily"
+        if "consensus_sizing_enabled" in extra and extra.get("consensus_sizing_enabled") is not None:
+            raw_cs_flag = extra.get("consensus_sizing_enabled")
+            if isinstance(raw_cs_flag, str):
+                eff_cs_enabled = raw_cs_flag.strip().lower() not in ("false", "0", "no", "off")
+            else:
+                eff_cs_enabled = bool(raw_cs_flag)
+        else:
+            eff_cs_enabled = bool(consensus_sizing_enabled)
         eff_force = bool(extra.get("force_refresh", force_refresh))
 
         prof, pq_path = _resolve_active_parquet(eff_profile_id)
         daily_series = str(prof.get("kalshi_daily_series") or "KXGOLDD")
         weekly_series = str(prof.get("kalshi_weekly_series") or "KXGOLDW")
+        chains_state = storage.load_chains_state(timeframe=eff_timeframe)
 
         # Resolve leak-free Excel twins (`Date < Target`, `N = N_UP + N_DOWN`) for either Manual AutoFilter or Auto Priority Chain
         if eff_source == "manual":
@@ -1658,9 +1685,12 @@ def create_app(data_dir: Optional[Path] = None) -> FastAPI:
                 custom_base_price=eff_base_price,
                 scaling_mode=eff_scaling,
                 timeframe=eff_timeframe,
+                reference_chains=chains_state["chains"],
+                consensus_sizing_enabled=eff_cs_enabled,
             )
             kalshi_targets = man_res["kalshi_targets"]
             resolved_date = man_res["target_date"]
+            active_consensus_sizing = man_res["consensus_sizing"]
 
             def _recompute_targets(live_spot: float) -> Dict[str, Any]:
                 return smart_engine.query_manual_day(
@@ -1678,13 +1708,23 @@ def create_app(data_dir: Optional[Path] = None) -> FastAPI:
                     scaling_mode=eff_scaling,
                     timeframe=eff_timeframe,
                     live_implied_spot=live_spot,
+                    reference_chains=chains_state["chains"],
+                    consensus_sizing_enabled=eff_cs_enabled,
                 )["kalshi_targets"]
         else:
-            chains_state = storage.load_chains_state(timeframe=eff_timeframe)
             target_chain, ens_id = _resolve_target_chain_for_run(
                 chains_state, eff_chain_id, extra.get("steps")
             )
-            steps = extra.get("steps") if extra.get("steps") is not None else target_chain["steps"]
+            fallback_builtin = next(
+                (c for c in chains_state["chains"] if c.get("locked_builtin") and not c.get("is_ensemble")),
+                target_chain,
+            )
+            default_steps = (
+                fallback_builtin["steps"]
+                if (target_chain.get("is_empty") and not target_chain.get("steps"))
+                else target_chain["steps"]
+            )
+            steps = extra.get("steps") if extra.get("steps") is not None else default_steps
             min_s = (
                 int(extra["min_samples"])
                 if extra.get("min_samples") is not None
@@ -1712,9 +1752,11 @@ def create_app(data_dir: Optional[Path] = None) -> FastAPI:
                 timeframe=eff_timeframe,
                 reference_chains=chains_state["chains"],
                 ensemble_id=ens_id,
+                consensus_sizing_enabled=eff_cs_enabled,
             )
             kalshi_targets = auto_res["kalshi_targets"]
             resolved_date = auto_res["target_date"]
+            active_consensus_sizing = auto_res["consensus_sizing"]
 
             def _recompute_targets(live_spot: float) -> Dict[str, Any]:
                 return smart_engine.run_auto_for_target(
@@ -1734,6 +1776,7 @@ def create_app(data_dir: Optional[Path] = None) -> FastAPI:
                     live_implied_spot=live_spot,
                     reference_chains=chains_state["chains"],
                     ensemble_id=ens_id,
+                    consensus_sizing_enabled=eff_cs_enabled,
                 )["kalshi_targets"]
 
         live_bal: Optional[float] = None
@@ -1754,6 +1797,8 @@ def create_app(data_dir: Optional[Path] = None) -> FastAPI:
             force_refresh=eff_force,
             timeframe=eff_timeframe,
             recompute_targets_fn=_recompute_targets if eff_base_price is None else None,
+            consensus_sizing=active_consensus_sizing,
+            consensus_sizing_enabled=eff_cs_enabled,
         )
         return {"ok": True, "profile_id": prof["id"], **board}
 

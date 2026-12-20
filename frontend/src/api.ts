@@ -245,6 +245,7 @@ export const api = {
     scaling_mode?: 'pct' | 'dollar';
     strike_step?: number;
     custom_strike?: number | null;
+    consensus_sizing_enabled?: boolean;
   }): Promise<ManualDayResponse> {
     const encoded = encodeURIComponent(JSON.stringify(payload));
     return requestJson(`/api/manual/query?q=${encoded}`);
@@ -265,6 +266,7 @@ export const api = {
     scaling_mode?: 'pct' | 'dollar';
     strike_step?: number;
     custom_strike?: number | null;
+    consensus_sizing_enabled?: boolean;
   }): Promise<AutoRunResponse> {
     const encoded = encodeURIComponent(JSON.stringify(payload));
     return requestJson(`/api/auto/run?q=${encoded}`);
@@ -383,6 +385,7 @@ export const api = {
     min_samples?: number;
     max_cap?: number | null;
     order_mode?: string;
+    consensus_sizing_enabled?: boolean;
     force_refresh?: boolean;
   }): Promise<KalshiLiveMarketsResponse> {
     const encoded = encodeURIComponent(JSON.stringify(payload));

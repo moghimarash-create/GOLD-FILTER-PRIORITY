@@ -60,6 +60,9 @@ export interface BarbellOrderDraft {
   kind: 'barbell';
   targetDate?: string;
   predictedDir?: string;
+  splitLabel?: string;
+  sizingMultiplier?: number;
+  consensusBadgeText?: string;
   legs: BarbellLegDraft[];
 }
 
@@ -171,6 +174,21 @@ export const KalshiOrderConfirmModal: React.FC<Props> = ({
         onExecuted(res.message);
         onClose();
       } else {
+        const legTotals = draft.legs.map((lg) =>
+          computeKalshiFeeAdjustedMetrics({
+            fairCents: lg.fairCents,
+            priceCents: lg.priceCents,
+            contracts: lg.count,
+          }).totalCostDollars
+        );
+        const totalBasketCost = legTotals.reduce((acc, v) => acc + v, 0);
+        if (totalBasketCost > maxOrderUsd + 1e-6) {
+          setErrorMsg(
+            `مجموع هزینه سبد باربل ($${totalBasketCost.toFixed(2)} با کارمزد) از سقف امنیتی مجاز ($${maxOrderUsd.toFixed(2)}) بیشتر است.`
+          );
+          setSubmitting(false);
+          return;
+        }
         const res = await api.placeKalshiBarbell({
           mode,
           confirm_live: isLive,
@@ -490,10 +508,18 @@ export const KalshiOrderConfirmModal: React.FC<Props> = ({
             </>
             )
           ) : (
-            /* Barbell 70/30 Two-Leg Summary */
+            /* Dynamic Consensus-Scaled Barbell Summary */
             <div className="space-y-2.5">
-              <div className="font-extrabold text-slate-800">
-                خلاصه سبد باربل ({draft.legs.length} پایه هم‌جهت با سیگنال {draft.predictedDir}):
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div className="font-extrabold text-slate-800">
+                  خلاصه سبد باربل {draft.splitLabel ? `(${draft.splitLabel})` : ''} · {draft.legs.length}{' '}
+                  پایه هم‌جهت با سیگنال {draft.predictedDir}:
+                </div>
+                {draft.consensusBadgeText && (
+                  <span className="rounded-lg border border-amber-300 bg-amber-50 px-2.5 py-0.5 text-[11px] font-extrabold text-amber-950">
+                    {draft.consensusBadgeText}
+                  </span>
+                )}
               </div>
               {draft.legs.map((lg) => {
                 const met = computeKalshiFeeAdjustedMetrics({
@@ -534,6 +560,29 @@ export const KalshiOrderConfirmModal: React.FC<Props> = ({
                   </div>
                 );
               })}
+              <div className="rounded-lg border border-slate-200 bg-white px-3 py-2 flex items-center justify-between text-[11px]">
+                <span className="font-bold text-slate-600">
+                  مجموع کل هزینه سبد باربل (با کارمزد کالشی):
+                </span>
+                <span className="font-mono font-extrabold text-slate-950 ltr-num">
+                  $
+                  {draft.legs
+                    .reduce(
+                      (sum, lg) =>
+                        sum +
+                        computeKalshiFeeAdjustedMetrics({
+                          fairCents: lg.fairCents,
+                          priceCents: lg.priceCents,
+                          contracts: lg.count,
+                        }).totalCostDollars,
+                      0
+                    )
+                    .toFixed(2)}{' '}
+                  <span className="text-slate-500 font-normal">
+                    (سقف امنیتی max_order_usd: ${maxOrderUsd.toFixed(2)})
+                  </span>
+                </span>
+              </div>
             </div>
           )}
 

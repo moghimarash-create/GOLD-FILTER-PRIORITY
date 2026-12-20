@@ -2592,3 +2592,597 @@ def test_ensemble_leaderboard_endpoint_4_windows_speed_and_app_password_auth(
         assert r_bearer.status_code == 200
         assert r_bearer.json()["count"] == 6
         assert secret not in r_bearer.text
+
+
+def _install_mock_kalshi_board_for_target(
+    monkeypatch: pytest.MonkeyPatch,
+    app,
+    *,
+    series_ticker: str,
+    event_ticker: str,
+    target_date: str,
+    p0: float,
+    tp1_price: float,
+    tp3_price: float,
+    predicted_dir: str,
+) -> None:
+    """
+    Install deterministic open Kalshi V2 markets around (P0, TP1, TP3) so both Safe Anchor
+    and cheap 5..35c Sniper legs have positive fee-adjusted Net Edge (> 0) for unit testing.
+    """
+    km = app.state.kalshi_manager
+    close_iso = f"{target_date}T22:00:00Z"
+
+    if predicted_dir == "UP":
+        # YES wins when Projected_Close > floor_strike
+        anchor_k = round(min(p0, tp1_price) - 0.5, 2)
+        mid_k = round((tp1_price + tp3_price) / 2.0, 2)
+        sniper_k = round(tp3_price - 0.25, 2)
+        mkts = [
+            {
+                "ticker": f"{event_ticker}-T{anchor_k:.2f}",
+                "event_ticker": event_ticker,
+                "status": "open",
+                "strike_type": "greater",
+                "floor_strike": anchor_k,
+                "close_time": close_iso,
+                "yes_bid_dollars": "0.3800",
+                "yes_ask_dollars": "0.4200",
+                "no_bid_dollars": "0.5800",
+                "no_ask_dollars": "0.6200",
+                "volume_fp": "650.00",
+                "title": f"Gold above {anchor_k:.2f}?",
+            },
+            {
+                "ticker": f"{event_ticker}-T{mid_k:.2f}",
+                "event_ticker": event_ticker,
+                "status": "open",
+                "strike_type": "greater",
+                "floor_strike": mid_k,
+                "close_time": close_iso,
+                "yes_bid_dollars": "0.2400",
+                "yes_ask_dollars": "0.2800",
+                "no_bid_dollars": "0.7200",
+                "no_ask_dollars": "0.7600",
+                "volume_fp": "420.00",
+                "title": f"Gold above {mid_k:.2f}?",
+            },
+            {
+                "ticker": f"{event_ticker}-T{sniper_k:.2f}",
+                "event_ticker": event_ticker,
+                "status": "open",
+                "strike_type": "greater",
+                "floor_strike": sniper_k,
+                "close_time": close_iso,
+                "yes_bid_dollars": "0.0800",
+                "yes_ask_dollars": "0.1000",
+                "no_bid_dollars": "0.9000",
+                "no_ask_dollars": "0.9200",
+                "volume_fp": "310.00",
+                "title": f"Gold above {sniper_k:.2f}?",
+            },
+        ]
+    else:
+        # DOWN -> recommended_side == "NO" (NO wins when Projected_Close <= floor_strike)
+        anchor_k = round(max(p0, tp1_price) + 0.5, 2)
+        mid_k = round((tp1_price + tp3_price) / 2.0, 2)
+        sniper_k = round(tp3_price + 0.25, 2)
+        mkts = [
+            {
+                "ticker": f"{event_ticker}-T{anchor_k:.2f}",
+                "event_ticker": event_ticker,
+                "status": "open",
+                "strike_type": "greater",
+                "floor_strike": anchor_k,
+                "close_time": close_iso,
+                "yes_bid_dollars": "0.5800",
+                "yes_ask_dollars": "0.6200",
+                "no_bid_dollars": "0.3800",
+                "no_ask_dollars": "0.4200",
+                "volume_fp": "650.00",
+                "title": f"Gold above {anchor_k:.2f}?",
+            },
+            {
+                "ticker": f"{event_ticker}-T{mid_k:.2f}",
+                "event_ticker": event_ticker,
+                "status": "open",
+                "strike_type": "greater",
+                "floor_strike": mid_k,
+                "close_time": close_iso,
+                "yes_bid_dollars": "0.7200",
+                "yes_ask_dollars": "0.7600",
+                "no_bid_dollars": "0.2400",
+                "no_ask_dollars": "0.2800",
+                "volume_fp": "420.00",
+                "title": f"Gold above {mid_k:.2f}?",
+            },
+            {
+                "ticker": f"{event_ticker}-T{sniper_k:.2f}",
+                "event_ticker": event_ticker,
+                "status": "open",
+                "strike_type": "greater",
+                "floor_strike": sniper_k,
+                "close_time": close_iso,
+                "yes_bid_dollars": "0.9000",
+                "yes_ask_dollars": "0.9200",
+                "no_bid_dollars": "0.0800",
+                "no_ask_dollars": "0.1000",
+                "volume_fp": "310.00",
+                "title": f"Gold above {sniper_k:.2f}?",
+            },
+        ]
+
+    def _mock_get(cache_key: str, endpoint_path: str, params=None, force_refresh: bool = False):
+        if endpoint_path == "/markets":
+            if (params or {}).get("series_ticker") == series_ticker:
+                return {"markets": mkts}
+            return {"markets": []}
+        if endpoint_path == "/events":
+            if (params or {}).get("series_ticker") == series_ticker:
+                return {
+                    "events": [
+                        {
+                            "event_ticker": event_ticker,
+                            "series_ticker": series_ticker,
+                            "title": f"Gold settlement on {target_date} 17:00 ET",
+                            "strike_date": close_iso,
+                        }
+                    ]
+                }
+            return {"events": []}
+        if endpoint_path == f"/events/{event_ticker}":
+            return {
+                "event": {
+                    "event_ticker": event_ticker,
+                    "series_ticker": series_ticker,
+                    "title": f"Gold settlement on {target_date} 17:00 ET",
+                    "strike_date": close_iso,
+                },
+                "markets": mkts,
+            }
+        return {}
+
+    monkeypatch.setattr(km, "_cached_public_get", _mock_get)
+
+
+def _find_ensemble_date_with_votes(
+    c: TestClient,
+    *,
+    timeframe: str,
+    chain_id: str,
+    agree_count: int,
+    total_members: int,
+) -> dict:
+    """Scan recent settled/pending dates via /api/weekly/schedule to find an exact (agree_count / total_members) date."""
+    sj = c.post(
+        "/api/weekly/schedule",
+        json={
+            "timeframe": timeframe,
+            "chain_id": chain_id,
+            "window": "2y" if timeframe == "weekly" else "6m",
+            "include_pending_52": True,
+        },
+    ).json()
+    all_dates = [d["date"] for wk in sj["weeks"] for d in wk.get("days", [])]
+    for dt_str in reversed(all_dates):
+        res = c.post(
+            "/api/auto/run",
+            json={"timeframe": timeframe, "target_date": dt_str, "chain_id": chain_id},
+        ).json()
+        ens = res.get("ensemble") or {}
+        if ens.get("agree_count") == agree_count and ens.get("total_members") == total_members:
+            return res
+    raise AssertionError(f"Could not find {agree_count}/{total_members} date for {chain_id} ({timeframe})")
+
+
+def test_consensus_sizing_full_3of3_and_5of5_multiplier_1_00_and_70_30_barbell(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """
+    Test 1: On unanimous 3/3 and 5/5 dates, multiplier is 1.00, adjusted_quarter_kelly_pct == raw_quarter_kelly_pct,
+    and Barbell split is 70/30.
+    """
+    app = create_app(data_dir=tmp_path / "cs_full")
+    with TestClient(app) as c:
+        for chain_id, total_m in [("ens_base3_aligned", 3), ("ens_base5_aligned", 5)]:
+            auto_res = _find_ensemble_date_with_votes(
+                c, timeframe="daily", chain_id=chain_id, agree_count=total_m, total_members=total_m
+            )
+            dt_str = auto_res["target_date"]
+            kt = auto_res["kalshi_targets"]
+            assert kt["consensus_sizing"]["tier"] == "FULL"
+            assert kt["consensus_sizing"]["effective_multiplier"] == 1.00
+            assert kt["consensus_sizing"]["barbell_split_label"] == "70/30"
+
+            _install_mock_kalshi_board_for_target(
+                monkeypatch,
+                app,
+                series_ticker="KXGOLDD",
+                event_ticker="KXGOLDD-TESTFULL",
+                target_date=dt_str,
+                p0=kt["base_price"],
+                tp1_price=kt["tp1"]["price"],
+                tp3_price=kt["tp3"]["price"],
+                predicted_dir=auto_res["predicted_dir"],
+            )
+            r_mkt = c.get(
+                "/api/kalshi/markets",
+                params={
+                    "timeframe": "daily",
+                    "target_date": dt_str,
+                    "chain_id": chain_id,
+                    "event_ticker": "KXGOLDD-TESTFULL",
+                    "force_refresh": True,
+                },
+            )
+            assert r_mkt.status_code == 200
+            assert b"NaN" not in r_mkt.content and b"Infinity" not in r_mkt.content
+            jm = r_mkt.json()
+            assert jm["consensus_sizing"]["tier"] == "FULL"
+            assert jm["consensus_sizing"]["effective_multiplier"] == 1.00
+            bb = jm["barbell_recommendation"]
+            assert bb["available"] is True
+            assert bb["split_label"] == "70/30"
+            assert bb["anchor_weight_pct"] == 70
+            assert bb["sniper_weight_pct"] == 30
+            assert bb["recommended_budget_usd"] == pytest.approx(bb["raw_budget_usd"], abs=1e-6)
+
+            pos_rows = [m for m in jm["markets"] if m["signal_metrics"]["is_positive_net_edge"]]
+            assert len(pos_rows) >= 2
+            for m in pos_rows:
+                sm = m["signal_metrics"]
+                assert sm["adjusted_quarter_kelly_pct"] == sm["raw_quarter_kelly_pct"]
+                assert sm["recommended_contracts"] == sm["raw_recommended_contracts"]
+
+
+def test_consensus_sizing_cautious_2of3_and_3of5_halves_kelly_and_budget_85_15_invariant_edge(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """
+    Test 2: On 2/3 (daily) and 3/5 (weekly) split-majority dates, multiplier is 0.50,
+    adjusted_quarter_kelly_pct is exact half of raw_quarter_kelly_pct, Barbell budget is halved,
+    and Barbell split is 85/15, while fair_value_cents and net_edge_cents stay 100% unchanged.
+    """
+    app = create_app(data_dir=tmp_path / "cs_cautious")
+    with TestClient(app) as c:
+        cases = [
+            ("daily", "ens_base3_aligned", 2, 3, "KXGOLDD", "KXGOLDD-TEST2OF3"),
+            ("weekly", "weekly_ens_base5_aligned", 3, 5, "KXGOLDW", "KXGOLDW-TEST3OF5"),
+        ]
+        for tf, chain_id, agr, tot, series, ev_ticker in cases:
+            auto_res = _find_ensemble_date_with_votes(
+                c, timeframe=tf, chain_id=chain_id, agree_count=agr, total_members=tot
+            )
+            dt_str = auto_res["target_date"]
+            kt = auto_res["kalshi_targets"]
+            assert kt["consensus_sizing"]["tier"] == "CAUTIOUS"
+            assert kt["consensus_sizing"]["effective_multiplier"] == 0.50
+            assert kt["consensus_sizing"]["barbell_split_label"] == "85/15"
+
+            _install_mock_kalshi_board_for_target(
+                monkeypatch,
+                app,
+                series_ticker=series,
+                event_ticker=ev_ticker,
+                target_date=dt_str,
+                p0=kt["base_price"],
+                tp1_price=kt["tp1"]["price"],
+                tp3_price=kt["tp3"]["price"],
+                predicted_dir=auto_res["predicted_dir"],
+            )
+            jm_on = c.get(
+                "/api/kalshi/markets",
+                params={
+                    "timeframe": tf,
+                    "target_date": dt_str,
+                    "chain_id": chain_id,
+                    "event_ticker": ev_ticker,
+                    "consensus_sizing_enabled": "true",
+                    "force_refresh": True,
+                },
+            ).json()
+            jm_off = c.get(
+                "/api/kalshi/markets",
+                params={
+                    "timeframe": tf,
+                    "target_date": dt_str,
+                    "chain_id": chain_id,
+                    "event_ticker": ev_ticker,
+                    "consensus_sizing_enabled": "false",
+                    "force_refresh": True,
+                },
+            ).json()
+
+            assert jm_on["consensus_sizing"]["tier"] == "CAUTIOUS"
+            assert jm_on["consensus_sizing"]["effective_multiplier"] == 0.50
+            bb_on = jm_on["barbell_recommendation"]
+            bb_off = jm_off["barbell_recommendation"]
+            assert bb_on["available"] is True
+            assert bb_on["split_label"] == "85/15"
+            assert bb_on["anchor_weight_pct"] == 85
+            assert bb_on["sniper_weight_pct"] == 15
+            assert bb_on["raw_budget_usd"] > 0
+            assert bb_on["recommended_budget_usd"] == pytest.approx(
+                round(bb_on["raw_budget_usd"] * 0.50, 2), abs=1e-6
+            )
+            assert bb_on["recommended_budget_usd"] == pytest.approx(
+                round(bb_off["recommended_budget_usd"] * 0.50, 2), abs=1e-6
+            )
+
+            for m_on, m_off in zip(jm_on["markets"], jm_off["markets"]):
+                assert m_on["ticker"] == m_off["ticker"]
+                # Fair Value cents and Net Edge cents MUST remain 100% invariant
+                assert m_on["fair_yes_cents"] == m_off["fair_yes_cents"]
+                assert m_on["fair_no_cents"] == m_off["fair_no_cents"]
+                assert m_on["fair_value_cents"] == m_off["fair_value_cents"]
+                assert m_on["net_edge_cents"] == m_off["net_edge_cents"]
+                sm_on = m_on["signal_metrics"]
+                sm_off = m_off["signal_metrics"]
+                assert sm_on["net_edge_cents"] == sm_off["net_edge_cents"]
+                if sm_on["is_positive_net_edge"] and sm_on["raw_quarter_kelly_pct"] > 0:
+                    assert sm_on["adjusted_quarter_kelly_pct"] == pytest.approx(
+                        round(sm_on["raw_quarter_kelly_pct"] * 0.50, 2), abs=1e-6
+                    )
+
+
+def test_consensus_sizing_strong_4of5_multiplier_0_80_and_80_20_barbell(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """
+    Test 3: On a 4/5 date of a 5-member ensemble, multiplier is 0.80 and Barbell split is 80/20.
+    """
+    app = create_app(data_dir=tmp_path / "cs_strong")
+    with TestClient(app) as c:
+        auto_res = _find_ensemble_date_with_votes(
+            c, timeframe="daily", chain_id="ens_base5_aligned", agree_count=4, total_members=5
+        )
+        dt_str = auto_res["target_date"]
+        kt = auto_res["kalshi_targets"]
+        assert kt["consensus_sizing"]["tier"] == "STRONG"
+        assert kt["consensus_sizing"]["effective_multiplier"] == 0.80
+        assert kt["consensus_sizing"]["barbell_split_label"] == "80/20"
+
+        _install_mock_kalshi_board_for_target(
+            monkeypatch,
+            app,
+            series_ticker="KXGOLDD",
+            event_ticker="KXGOLDD-TEST4OF5",
+            target_date=dt_str,
+            p0=kt["base_price"],
+            tp1_price=kt["tp1"]["price"],
+            tp3_price=kt["tp3"]["price"],
+            predicted_dir=auto_res["predicted_dir"],
+        )
+        jm = c.get(
+            "/api/kalshi/markets",
+            params={
+                "timeframe": "daily",
+                "target_date": dt_str,
+                "chain_id": "ens_base5_aligned",
+                "event_ticker": "KXGOLDD-TEST4OF5",
+                "force_refresh": True,
+            },
+        ).json()
+        assert jm["consensus_sizing"]["tier"] == "STRONG"
+        assert jm["consensus_sizing"]["effective_multiplier"] == 0.80
+        bb = jm["barbell_recommendation"]
+        assert bb["available"] is True
+        assert bb["split_label"] == "80/20"
+        assert bb["anchor_weight_pct"] == 80
+        assert bb["sniper_weight_pct"] == 20
+        assert bb["recommended_budget_usd"] == pytest.approx(
+            round(bb["raw_budget_usd"] * 0.80, 2), abs=1e-6
+        )
+        for m in jm["markets"]:
+            sm = m["signal_metrics"]
+            if sm["is_positive_net_edge"] and sm["raw_quarter_kelly_pct"] > 0:
+                assert sm["adjusted_quarter_kelly_pct"] == pytest.approx(
+                    round(sm["raw_quarter_kelly_pct"] * 0.80, 2), abs=1e-6
+                )
+
+
+def test_consensus_sizing_single_chain_contrarian_0_25_and_100_0_zero_sniper(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """
+    Test 4: When a single (non-ensemble) chain votes opposite to the 3-formula reference consensus,
+    tier is CONTRARIAN, multiplier is 0.25, and Barbell split is 100/0 with 0 Sniper contracts.
+    """
+    app = create_app(data_dir=tmp_path / "cs_contrarian")
+    with TestClient(app) as c:
+        chains_list = c.get("/api/priority-chains", params={"timeframe": "daily"}).json()["chains"]
+        builtin_bases = [
+            ch for ch in chains_list if ch.get("locked_builtin") and not ch.get("is_ensemble")
+        ]
+        assert len(builtin_bases) >= 5
+        base2, base3, base5 = builtin_bases[1], builtin_bases[2], builtin_bases[4]
+        base5_id = base5["id"]
+
+        c.post(
+            "/api/priority-chains",
+            json={
+                "timeframe": "daily",
+                "chain_id": "daily_discovery_1",
+                "min_samples": base2["min_samples"],
+                "steps": base2["steps"],
+            },
+        )
+        c.post(
+            "/api/priority-chains",
+            json={
+                "timeframe": "daily",
+                "chain_id": "daily_discovery_2",
+                "min_samples": base3["min_samples"],
+                "steps": base3["steps"],
+            },
+        )
+
+        # Scan recent dates via /api/weekly/schedule to find a date where single chain Base 5 opposes 3-reference consensus
+        sj = c.post(
+            "/api/weekly/schedule",
+            json={"timeframe": "daily", "window": "3m", "include_pending_52": True},
+        ).json()
+        recent_dates = [d["date"] for wk in sj["weeks"] for d in wk.get("days", [])]
+        contrarian_auto = None
+        for dt_cand in reversed(recent_dates):
+            res_cand = c.post(
+                "/api/auto/run",
+                json={
+                    "timeframe": "daily",
+                    "target_date": dt_cand,
+                    "chain_id": base5_id,
+                },
+            ).json()
+            if res_cand["kalshi_targets"]["consensus_sizing"]["tier"] == "CONTRARIAN":
+                contrarian_auto = res_cand
+                break
+        assert contrarian_auto is not None, "Expected at least one contrarian single-chain date"
+
+        dt_str = contrarian_auto["target_date"]
+        kt = contrarian_auto["kalshi_targets"]
+        cs = kt["consensus_sizing"]
+        assert cs["source"] == "reference_consensus"
+        assert cs["is_aligned_with_consensus"] is False
+        assert cs["tier"] == "CONTRARIAN"
+        assert cs["effective_multiplier"] == 0.25
+        assert cs["barbell_split_label"] == "100/0"
+
+        _install_mock_kalshi_board_for_target(
+            monkeypatch,
+            app,
+            series_ticker="KXGOLDD",
+            event_ticker="KXGOLDD-CONTRARIAN",
+            target_date=dt_str,
+            p0=kt["base_price"],
+            tp1_price=kt["tp1"]["price"],
+            tp3_price=kt["tp3"]["price"],
+            predicted_dir=contrarian_auto["predicted_dir"],
+        )
+        jm = c.get(
+            "/api/kalshi/markets",
+            params={
+                "timeframe": "daily",
+                "target_date": dt_str,
+                "chain_id": base5_id,
+                "event_ticker": "KXGOLDD-CONTRARIAN",
+                "force_refresh": True,
+            },
+        ).json()
+        assert jm["consensus_sizing"]["tier"] == "CONTRARIAN"
+        assert jm["consensus_sizing"]["effective_multiplier"] == 0.25
+        bb = jm["barbell_recommendation"]
+        assert bb["available"] is True
+        assert bb["split_label"] == "100/0"
+        assert bb["anchor_weight_pct"] == 100
+        assert bb["sniper_weight_pct"] == 0
+        assert bb["sniper_contracts"] == 0
+        assert bb["sniper_leg"] is None
+        assert bb["safe_anchor"] is not None
+        assert bb["safe_anchor"]["contracts"] >= 1
+        assert bb["recommended_budget_usd"] == pytest.approx(
+            round(bb["raw_budget_usd"] * 0.25, 2), abs=1e-6
+        )
+        assert bb["total_cost_usd"] <= jm["sizing_context"]["max_order_usd"]
+
+
+def test_consensus_sizing_disabled_flag_reverts_to_1_00_and_70_30_safe_json(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """
+    Test 5: Sending consensus_sizing_enabled=false reverts effective_multiplier to 1.00
+    and Barbell split to 70/30 across both Live Markets and Simulator endpoints with zero NaN/Inf.
+    """
+    app = create_app(data_dir=tmp_path / "cs_disabled")
+    with TestClient(app) as c:
+        auto_on_resp = _find_ensemble_date_with_votes(
+            c, timeframe="daily", chain_id="ens_base3_aligned", agree_count=2, total_members=3
+        )
+        dt_str = auto_on_resp["target_date"]
+        kt_on = auto_on_resp["kalshi_targets"]
+        assert kt_on["consensus_sizing"]["effective_multiplier"] == 0.50
+
+        # Simulator endpoint (/api/auto/run) with consensus_sizing_enabled=False and simulator_market_cents
+        r_sim_on = c.post(
+            "/api/auto/run",
+            json={
+                "timeframe": "daily",
+                "target_date": dt_str,
+                "chain_id": "ens_base3_aligned",
+                "consensus_sizing_enabled": True,
+                "simulator_market_cents": 25.0,
+            },
+        )
+        r_sim_off = c.post(
+            "/api/auto/run",
+            json={
+                "timeframe": "daily",
+                "target_date": dt_str,
+                "chain_id": "ens_base3_aligned",
+                "consensus_sizing_enabled": False,
+                "simulator_market_cents": 25.0,
+            },
+        )
+        assert r_sim_on.status_code == 200 and r_sim_off.status_code == 200
+        assert b"NaN" not in r_sim_on.content and b"Infinity" not in r_sim_on.content
+        assert b"NaN" not in r_sim_off.content and b"Infinity" not in r_sim_off.content
+
+        js_on = r_sim_on.json()["kalshi_targets"]
+        js_off = r_sim_off.json()["kalshi_targets"]
+        assert js_off["consensus_sizing"]["enabled"] is False
+        assert js_off["consensus_sizing"]["raw_multiplier"] == 0.50
+        assert js_off["consensus_sizing"]["effective_multiplier"] == 1.00
+        assert js_off["consensus_sizing"]["barbell_split_label"] == "70/30"
+
+        pos_ladder_rows = [
+            (r1, r0)
+            for r1, r0 in zip(js_on["strike_ladder"], js_off["strike_ladder"])
+            if (r0.get("raw_quarter_kelly_pct") or 0) > 0
+        ]
+        assert len(pos_ladder_rows) >= 1
+        for r1, r0 in pos_ladder_rows:
+            assert r1["fair_yes_cents"] == r0["fair_yes_cents"]
+            assert r1["fair_no_cents"] == r0["fair_no_cents"]
+            assert r1["fair_value_cents"] == r0["fair_value_cents"]
+            assert r1["net_edge_cents"] == r0["net_edge_cents"]
+            assert r1["adjusted_quarter_kelly_pct"] == pytest.approx(
+                round(r1["raw_quarter_kelly_pct"] * 0.50, 2), abs=1e-6
+            )
+            assert r0["adjusted_quarter_kelly_pct"] == r0["raw_quarter_kelly_pct"]
+
+        # Live Kalshi markets endpoint with consensus_sizing_enabled=false
+        _install_mock_kalshi_board_for_target(
+            monkeypatch,
+            app,
+            series_ticker="KXGOLDD",
+            event_ticker="KXGOLDD-DISABLED",
+            target_date=dt_str,
+            p0=kt_on["base_price"],
+            tp1_price=kt_on["tp1"]["price"],
+            tp3_price=kt_on["tp3"]["price"],
+            predicted_dir=auto_on_resp["predicted_dir"],
+        )
+        r_mkt_off = c.get(
+            "/api/kalshi/markets",
+            params={
+                "timeframe": "daily",
+                "target_date": dt_str,
+                "chain_id": "ens_base3_aligned",
+                "event_ticker": "KXGOLDD-DISABLED",
+                "consensus_sizing_enabled": "false",
+                "force_refresh": True,
+            },
+        )
+        assert r_mkt_off.status_code == 200
+        assert b"NaN" not in r_mkt_off.content and b"Infinity" not in r_mkt_off.content
+        jm_off = r_mkt_off.json()
+        assert jm_off["consensus_sizing_enabled"] is False
+        assert jm_off["consensus_sizing"]["effective_multiplier"] == 1.00
+        assert jm_off["barbell_recommendation"]["split_label"] == "70/30"
+        assert jm_off["barbell_recommendation"]["anchor_weight_pct"] == 70
+        assert jm_off["barbell_recommendation"]["sniper_weight_pct"] == 30
+        assert jm_off["barbell_recommendation"]["sniper_leg"] is not None
+        for m in jm_off["markets"]:
+            sm = m["signal_metrics"]
+            assert sm["adjusted_quarter_kelly_pct"] == sm["raw_quarter_kelly_pct"]
+            assert sm["recommended_contracts"] == sm["raw_recommended_contracts"]
+

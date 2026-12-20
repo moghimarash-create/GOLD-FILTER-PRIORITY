@@ -234,6 +234,34 @@ export interface KalshiTwinPoint {
   matched_members?: string[];
 }
 
+export type ConsensusSizingTier = 'FULL' | 'STRONG' | 'CAUTIOUS' | 'CONTRARIAN';
+
+export interface ConsensusSizingMeta {
+  enabled: boolean;
+  consensus_sizing_enabled?: boolean;
+  source: 'ensemble' | 'reference_consensus' | string;
+  tier: ConsensusSizingTier;
+  predicted_dir: 'UP' | 'DOWN';
+  consensus_dir: 'UP' | 'DOWN';
+  is_aligned_with_consensus: boolean;
+  agree_count: number;
+  aligned_votes: number;
+  reference_agree_count: number;
+  total_members: number;
+  vote_ratio_label: string;
+  raw_multiplier: number;
+  effective_multiplier: number;
+  multiplier: number;
+  raw_anchor_weight_pct: number;
+  raw_sniper_weight_pct: number;
+  anchor_weight_pct: number;
+  sniper_weight_pct: number;
+  raw_barbell_split_label: string;
+  barbell_split_label: string;
+  badge_text: string;
+  effective_badge_text?: string;
+}
+
 export interface KalshiTargetsPayload {
   timeframe?: TimeframeMode;
   target_date: string;
@@ -271,6 +299,13 @@ export interface KalshiTargetsPayload {
     dollar?: KalshiModePayload;
   };
   twins: KalshiTwinPoint[];
+  consensus_sizing?: ConsensusSizingMeta;
+  barbell_split?: {
+    anchor_weight_pct: number;
+    sniper_weight_pct: number;
+    split_label: string;
+    sizing_multiplier: number;
+  };
 }
 
 export interface TargetHitRatesSummary {
@@ -999,7 +1034,14 @@ export interface KalshiFeeEdgeMetrics {
   full_kelly: number;
   quarter_kelly: number;
   quarter_kelly_pct: number;
+  raw_quarter_kelly?: number;
+  raw_quarter_kelly_pct?: number;
+  adjusted_quarter_kelly?: number;
+  adjusted_quarter_kelly_pct?: number;
+  sizing_multiplier?: number;
   is_positive_net_edge: boolean;
+  raw_recommended_contracts?: number;
+  raw_recommended_cost_usd?: number;
   recommended_contracts: number;
   recommended_cost_usd: number;
   unit_fee_dollars?: number;
@@ -1043,6 +1085,13 @@ export interface KalshiLiveMarketRow {
   fair_no_prob: number;
   fair_yes_cents: number;
   fair_no_cents: number;
+  fair_value_cents?: number;
+  net_edge_cents?: number | null;
+  raw_quarter_kelly_pct?: number;
+  adjusted_quarter_kelly_pct?: number;
+  raw_recommended_contracts?: number;
+  recommended_contracts?: number;
+  sizing_multiplier?: number;
   yes_metrics: KalshiFeeEdgeMetrics;
   no_metrics: KalshiFeeEdgeMetrics;
   signal_side: 'YES' | 'NO';
@@ -1070,6 +1119,7 @@ export interface KalshiBarbellLeg {
   role: 'safe_anchor' | 'sniper' | string;
   role_label: string;
   weight_pct: number;
+  raw_weight_pct?: number;
   ticker: string;
   event_ticker: string;
   strike_type?: string;
@@ -1080,12 +1130,15 @@ export interface KalshiBarbellLeg {
   price_cents: number;
   fair_cents: number;
   auto_tp_cents: number;
+  raw_contracts?: number;
   contracts: number;
   fee_dollars: number;
   total_cost_usd: number;
   max_payout_usd: number;
   max_profit_usd: number;
   net_edge_cents: number | null;
+  raw_quarter_kelly_pct?: number;
+  adjusted_quarter_kelly_pct?: number;
   quarter_kelly_pct: number;
   win_twins: number;
   total_twins: number;
@@ -1095,6 +1148,17 @@ export interface KalshiBarbellRecommendation {
   available: boolean;
   side: 'YES' | 'NO';
   reason: string | null;
+  anchor_weight_pct?: number;
+  sniper_weight_pct?: number;
+  split_label?: string;
+  sizing_multiplier?: number;
+  raw_budget_usd?: number;
+  recommended_budget_usd?: number;
+  anchor_budget_usd?: number;
+  sniper_budget_usd?: number;
+  anchor_contracts?: number;
+  sniper_contracts?: number;
+  consensus_sizing?: ConsensusSizingMeta | null;
   safe_anchor: KalshiBarbellLeg | null;
   sniper_leg: KalshiBarbellLeg | null;
   total_cost_usd: number;
@@ -1137,10 +1201,15 @@ export interface KalshiLiveMarketsResponse {
   total_twins: number;
   up_twins: number;
   down_twins: number;
+  consensus_sizing_enabled?: boolean;
+  consensus_sizing?: ConsensusSizingMeta;
   sizing_context: {
     mode: KalshiExecutionMode;
     bankroll_usd: number;
     max_order_usd: number;
+    effective_max_order_usd?: number;
+    sizing_multiplier?: number;
+    barbell_split_label?: string;
     max_daily_exposure_usd: number;
     today_exposure_usd: number;
     remaining_daily_exposure_usd: number;

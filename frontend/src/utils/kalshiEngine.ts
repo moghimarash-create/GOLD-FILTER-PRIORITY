@@ -352,29 +352,80 @@ export function recomputeKalshiEmpiricalView(
  */
 export function computeEdgeAndQuarterKelly(
   fairCents: number,
-  marketCentsRaw: string | number | null | undefined
+  marketCentsRaw: string | number | null | undefined,
+  opts?: {
+    sizingMultiplier?: number;
+    bankrollUsd?: number;
+    maxOrderUsd?: number;
+  }
 ): {
   valid: boolean;
   marketCents: number | null;
   edgeCents: number | null;
+  rawQuarterKellyPct: number | null;
   quarterKellyPct: number | null;
+  rawRecommendedContracts: number;
+  recommendedContracts: number;
   isPositiveEv: boolean;
 } {
   if (marketCentsRaw === null || marketCentsRaw === undefined || String(marketCentsRaw).trim() === '') {
-    return { valid: false, marketCents: null, edgeCents: null, quarterKellyPct: null, isPositiveEv: false };
+    return {
+      valid: false,
+      marketCents: null,
+      edgeCents: null,
+      rawQuarterKellyPct: null,
+      quarterKellyPct: null,
+      rawRecommendedContracts: 0,
+      recommendedContracts: 0,
+      isPositiveEv: false,
+    };
   }
   const m = Number(marketCentsRaw);
   if (!Number.isFinite(m) || m <= 0 || m >= 100) {
-    return { valid: false, marketCents: null, edgeCents: null, quarterKellyPct: null, isPositiveEv: false };
+    return {
+      valid: false,
+      marketCents: null,
+      edgeCents: null,
+      rawQuarterKellyPct: null,
+      quarterKellyPct: null,
+      rawRecommendedContracts: 0,
+      recommendedContracts: 0,
+      isPositiveEv: false,
+    };
   }
+  const multRaw = opts?.sizingMultiplier ?? 1.0;
+  const effMult = Number.isFinite(multRaw) ? Math.max(0, Math.min(1, multRaw)) : 1.0;
+  const bankroll = Number.isFinite(opts?.bankrollUsd) && (opts?.bankrollUsd || 0) > 0 ? Number(opts!.bankrollUsd) : 1000.0;
+  const maxOrd = Number.isFinite(opts?.maxOrderUsd) && (opts?.maxOrderUsd || 0) > 0 ? Number(opts!.maxOrderUsd) : 50.0;
+
   const edge = roundTo(fairCents - m, 2);
   const fullKelly = edge > 0 ? edge / (100.0 - m) : 0;
-  const qKellyPct = edge > 0 ? roundTo(0.25 * fullKelly * 100.0, 2) : 0;
+  const rawQK = edge > 0 ? 0.25 * fullKelly : 0;
+  const rawQKPct = edge > 0 ? roundTo(rawQK * 100.0, 2) : 0;
+  const adjQKPct = edge > 0 ? roundTo(rawQKPct * effMult, 2) : 0;
+
+  const pDollars = m / 100.0;
+  const solveContracts = (mult: number): number => {
+    if (edge <= 0 || mult <= 0 || pDollars <= 0) return 0;
+    const cap = Math.min(bankroll * rawQK * mult, maxOrd * mult, bankroll);
+    let cTry = Math.floor(cap / pDollars);
+    const hardLim = Math.min(maxOrd * mult, bankroll);
+    while (cTry > 0) {
+      const fee = Math.ceil(0.07 * cTry * pDollars * (1.0 - pDollars) * 100.0 - 1e-12) / 100.0;
+      if (cTry * pDollars + fee <= hardLim + 1e-9) return cTry;
+      cTry--;
+    }
+    return 0;
+  };
+
   return {
     valid: true,
     marketCents: m,
     edgeCents: edge,
-    quarterKellyPct: qKellyPct,
+    rawQuarterKellyPct: rawQKPct,
+    quarterKellyPct: adjQKPct,
+    rawRecommendedContracts: solveContracts(1.0),
+    recommendedContracts: solveContracts(effMult),
     isPositiveEv: edge > 0,
   };
 }

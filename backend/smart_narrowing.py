@@ -1057,6 +1057,155 @@ class SmartNarrowingEngine:
             "formulas": formulas_out,
         }
 
+    @staticmethod
+    def build_consensus_sizing_meta(
+        predicted_dir: str,
+        is_ensemble: bool = False,
+        ensemble_meta: Optional[Dict[str, Any]] = None,
+        formula_consensus: Optional[Dict[str, Any]] = None,
+        consensus_sizing_enabled: bool = True,
+    ) -> Dict[str, Any]:
+        """
+        Pure 100% empirical Consensus-Scaled Quarter-Kelly & Dynamic Barbell Split metadata:
+          - Ensemble active (`is_ensemble=True`, 3 or 5 members):
+              * 3/3 or 5/5 (unanimous) -> FULL     | multiplier=1.00 | Barbell 70/30
+              * 4/5                    -> STRONG   | multiplier=0.80 | Barbell 80/20
+              * 2/3 or 3/5             -> CAUTIOUS | multiplier=0.50 | Barbell 85/15
+          - Single chain / Manual active (`is_ensemble=False`), compared leak-free against 3 reference formulas:
+              * Aligned with unanimous ref (3/3) -> FULL       | multiplier=1.00 | Barbell 70/30
+              * Aligned with majority ref  (2/3) -> CAUTIOUS   | multiplier=0.50 | Barbell 85/15
+              * Opposing majority ref (1/3, 0/3) -> CONTRARIAN | multiplier=0.25 | Barbell 100/0 (0 Sniper)
+          - When `consensus_sizing_enabled=False`, effective_multiplier reverts to 1.00 and Barbell split to 70/30.
+        """
+        fa_digits = str.maketrans("0123456789", "۰۱۲۳۴۵۶۷۸۹")
+
+        def _fa(num: int) -> str:
+            return str(int(num)).translate(fa_digits)
+
+        pred = "DOWN" if str(predicted_dir or "UP").strip().upper() == "DOWN" else "UP"
+        enabled = bool(consensus_sizing_enabled)
+
+        if is_ensemble and isinstance(ensemble_meta, dict):
+            source = "ensemble"
+            total_members = max(1, int(ensemble_meta.get("total_members") or 1))
+            agree_count = max(1, min(total_members, int(ensemble_meta.get("agree_count") or 1)))
+            aligned_votes = agree_count
+            ref_agree_count = agree_count
+            cons_dir = pred
+            is_aligned = True
+
+            if agree_count >= total_members:
+                tier = "FULL"
+                raw_mult = 1.00
+                raw_anchor_pct, raw_sniper_pct = 70, 30
+                badge_text = (
+                    f"توافق کامل {_fa(agree_count)} از {_fa(total_members)} ★ · "
+                    f"سایز ۱۰۰٪ (1.00x) · باربل ۷۰/۳۰"
+                )
+            elif total_members == 5 and agree_count == 4:
+                tier = "STRONG"
+                raw_mult = 0.80
+                raw_anchor_pct, raw_sniper_pct = 80, 20
+                badge_text = (
+                    f"توافق قوی {_fa(agree_count)} از {_fa(total_members)} · "
+                    f"سایز ۸۰٪ (0.80x) · باربل ۸۰/۲۰"
+                )
+            else:
+                tier = "CAUTIOUS"
+                raw_mult = 0.50
+                raw_anchor_pct, raw_sniper_pct = 85, 15
+                badge_text = (
+                    f"توافق مرزی {_fa(agree_count)} از {_fa(total_members)} ⚠️ · "
+                    f"سایز احتیاطی ۵۰٪ (0.50x) · باربل دفاعی ۸۵/۱۵"
+                )
+        elif isinstance(formula_consensus, dict) and int(formula_consensus.get("total_evaluated") or 0) > 0:
+            source = "reference_consensus"
+            total_members = max(1, int(formula_consensus.get("total_evaluated") or 1))
+            cons_dir = (
+                "DOWN"
+                if str(formula_consensus.get("consensus_dir") or pred).strip().upper() == "DOWN"
+                else "UP"
+            )
+            up_v = int(formula_consensus.get("up_votes") or 0)
+            dn_v = int(formula_consensus.get("down_votes") or 0)
+            aligned_votes = up_v if pred == "UP" else dn_v
+            ref_agree_count = max(1, int(formula_consensus.get("agree_count") or max(up_v, dn_v, 1)))
+            agree_count = aligned_votes
+            is_aligned = pred == cons_dir
+
+            if not is_aligned:
+                tier = "CONTRARIAN"
+                raw_mult = 0.25
+                raw_anchor_pct, raw_sniper_pct = 100, 0
+                badge_text = (
+                    f"خلاف اجماع مرجع ({_fa(aligned_votes)} از {_fa(total_members)}) ⛔ · "
+                    f"سایز حداقلی ۲۵٪ (0.25x) · فقط لنگر امن ۱۰۰/۰"
+                )
+            elif aligned_votes >= total_members:
+                tier = "FULL"
+                raw_mult = 1.00
+                raw_anchor_pct, raw_sniper_pct = 70, 30
+                badge_text = (
+                    f"توافق کامل {_fa(aligned_votes)} از {_fa(total_members)} ★ · "
+                    f"سایز ۱۰۰٪ (1.00x) · باربل ۷۰/۳۰"
+                )
+            else:
+                tier = "CAUTIOUS"
+                raw_mult = 0.50
+                raw_anchor_pct, raw_sniper_pct = 85, 15
+                badge_text = (
+                    f"توافق مرزی {_fa(aligned_votes)} از {_fa(total_members)} ⚠️ · "
+                    f"سایز احتیاطی ۵۰٪ (0.50x) · باربل دفاعی ۸۵/۱۵"
+                )
+        else:
+            source = "reference_consensus"
+            total_members = 1
+            agree_count = 1
+            aligned_votes = 1
+            ref_agree_count = 1
+            cons_dir = pred
+            is_aligned = True
+            tier = "FULL"
+            raw_mult = 1.00
+            raw_anchor_pct, raw_sniper_pct = 70, 30
+            badge_text = "توافق کامل ۱ از ۱ ★ · سایز ۱۰۰٪ (1.00x) · باربل ۷۰/۳۰"
+
+        eff_mult = round(float(raw_mult if enabled else 1.00), 2)
+        eff_anchor_pct = int(raw_anchor_pct if enabled else 70)
+        eff_sniper_pct = int(raw_sniper_pct if enabled else 30)
+        eff_split_label = f"{eff_anchor_pct}/{eff_sniper_pct}"
+        raw_split_label = f"{raw_anchor_pct}/{raw_sniper_pct}"
+
+        return {
+            "enabled": enabled,
+            "consensus_sizing_enabled": enabled,
+            "source": source,
+            "tier": tier,
+            "predicted_dir": pred,
+            "consensus_dir": cons_dir,
+            "is_aligned_with_consensus": is_aligned,
+            "agree_count": agree_count,
+            "aligned_votes": aligned_votes,
+            "reference_agree_count": ref_agree_count,
+            "total_members": total_members,
+            "vote_ratio_label": f"{aligned_votes}/{total_members}",
+            "raw_multiplier": round(float(raw_mult), 2),
+            "effective_multiplier": eff_mult,
+            "multiplier": eff_mult,
+            "raw_anchor_weight_pct": int(raw_anchor_pct),
+            "raw_sniper_weight_pct": int(raw_sniper_pct),
+            "anchor_weight_pct": eff_anchor_pct,
+            "sniper_weight_pct": eff_sniper_pct,
+            "raw_barbell_split_label": raw_split_label,
+            "barbell_split_label": eff_split_label,
+            "badge_text": badge_text,
+            "effective_badge_text": (
+                badge_text
+                if enabled
+                else f"ضریب هوشمند غیرفعال · سایز ۱۰۰٪ (1.00x) · باربل ۷۰/۳۰ [وضعیت توافق: {tier}]"
+            ),
+        }
+
     # ---- Virtual Locked Ensemble Engine (6 Read-Only Multi-Base & Reference Ensembles: Union vs Aligned) ----
     def _compile_member_chain(
         self,
@@ -2833,6 +2982,81 @@ class SmartNarrowingEngine:
             "twins": twins_list,
         }
 
+    @staticmethod
+    def _annotate_kalshi_targets_consensus_sizing(
+        kalshi_targets: Dict[str, Any],
+        consensus_sizing: Dict[str, Any],
+        simulator_market_cents: Optional[float] = None,
+        max_order_usd: float = 50.0,
+        bankroll_usd: float = 1000.0,
+    ) -> None:
+        """
+        Attach `consensus_sizing` and `barbell_split` metadata onto `kalshi_targets` and its simulator
+        strike ladder (without altering `fair_yes_cents`, `fair_no_cents`, or `net_edge_cents`).
+        If `simulator_market_cents` (`1..99¢`) is provided, also pre-evaluates `raw_quarter_kelly_pct`,
+        `adjusted_quarter_kelly_pct`, `raw_recommended_contracts`, and `recommended_contracts` on each
+        simulator strike row.
+        """
+        from .kalshi_client import compute_recommended_contracts
+
+        eff_mult = float(consensus_sizing.get("effective_multiplier", 1.0))
+        pred_dir = str(kalshi_targets.get("predicted_dir") or "UP").upper()
+        use_no_side = pred_dir == "DOWN"
+
+        valid_mkt_c: Optional[float] = None
+        if simulator_market_cents is not None:
+            try:
+                mc_f = float(simulator_market_cents)
+                if not math.isnan(mc_f) and not math.isinf(mc_f) and 1.0 <= mc_f <= 99.0:
+                    valid_mkt_c = round(mc_f, 2)
+            except (TypeError, ValueError):
+                valid_mkt_c = None
+
+        def _enrich_sim_row(row: Optional[Dict[str, Any]]) -> None:
+            if not isinstance(row, dict):
+                return
+            row["sizing_multiplier"] = eff_mult
+            if valid_mkt_c is not None:
+                fair_c = float(row.get("fair_no_cents" if use_no_side else "fair_yes_cents") or 0.0)
+                sim_eval = compute_recommended_contracts(
+                    fair_prob=fair_c / 100.0,
+                    price_cents=valid_mkt_c,
+                    bankroll_usd=bankroll_usd,
+                    max_order_usd=max_order_usd,
+                    remaining_daily_exposure_usd=max(200.0, max_order_usd * 4.0),
+                    is_maker=False,
+                    sizing_multiplier=eff_mult,
+                )
+                row["market_cents"] = valid_mkt_c
+                row["fair_value_cents"] = fair_c
+                row["net_edge_cents"] = sim_eval["net_edge_cents"]
+                row["raw_quarter_kelly_pct"] = sim_eval["raw_quarter_kelly_pct"]
+                row["adjusted_quarter_kelly_pct"] = sim_eval["adjusted_quarter_kelly_pct"]
+                row["raw_recommended_contracts"] = sim_eval["raw_recommended_contracts"]
+                row["recommended_contracts"] = sim_eval["recommended_contracts"]
+
+        modes_map = kalshi_targets.get("modes") or {}
+        visited_rows: set[int] = set()
+        for mp in list(modes_map.values()) + [kalshi_targets]:
+            if not isinstance(mp, dict):
+                continue
+            for r in mp.get("strike_ladder") or []:
+                if id(r) not in visited_rows:
+                    visited_rows.add(id(r))
+                    _enrich_sim_row(r)
+            cs_ev = mp.get("custom_strike_eval")
+            if isinstance(cs_ev, dict) and id(cs_ev) not in visited_rows:
+                visited_rows.add(id(cs_ev))
+                _enrich_sim_row(cs_ev)
+
+        kalshi_targets["consensus_sizing"] = consensus_sizing
+        kalshi_targets["barbell_split"] = {
+            "anchor_weight_pct": consensus_sizing["anchor_weight_pct"],
+            "sniper_weight_pct": consensus_sizing["sniper_weight_pct"],
+            "split_label": consensus_sizing["barbell_split_label"],
+            "sizing_multiplier": eff_mult,
+        }
+
     # ---- 1. Single-Day / Single-Week Auto Narrowing (Powers Tab 2 & Sticky Live Target Badge) ----
     def run_auto_for_target(
         self,
@@ -2855,6 +3079,10 @@ class SmartNarrowingEngine:
         live_implied_spot: Optional[float] = None,
         reference_chains: Optional[Sequence[Dict[str, Any]]] = None,
         ensemble_id: Optional[str] = None,
+        consensus_sizing_enabled: bool = True,
+        simulator_market_cents: Optional[float] = None,
+        max_order_usd: float = 50.0,
+        bankroll_usd: float = 1000.0,
     ) -> Dict[str, Any]:
         t0 = time.perf_counter()
         tf = _clean_timeframe(timeframe)
@@ -2919,6 +3147,25 @@ class SmartNarrowingEngine:
         else:
             outcome = "UNKNOWN"
 
+        consensus = (
+            self.compute_formula_consensus(
+                profile_id=profile_id,
+                parquet_path=parquet_path,
+                chains_for_tf=reference_chains,
+                target_date=t_date,
+                timeframe=tf,
+            )
+            if reference_chains is not None
+            else None
+        )
+        consensus_sizing = self.build_consensus_sizing_meta(
+            predicted_dir=pred_dir,
+            is_ensemble=is_ens,
+            ensemble_meta=ev.get("ensemble_meta") if is_ens else None,
+            formula_consensus=consensus,
+            consensus_sizing_enabled=consensus_sizing_enabled,
+        )
+
         kalshi_targets = self._compute_kalshi_empirical_targets(
             idx_ds=idx_ds,
             target_pos=t_pos,
@@ -2931,6 +3178,13 @@ class SmartNarrowingEngine:
             include_ladder=True,
             include_twins=True,
             live_implied_spot=live_implied_spot,
+        )
+        self._annotate_kalshi_targets_consensus_sizing(
+            kalshi_targets=kalshi_targets,
+            consensus_sizing=consensus_sizing,
+            simulator_market_cents=simulator_market_cents,
+            max_order_usd=max_order_usd,
+            bankroll_usd=bankroll_usd,
         )
         p0_val = kalshi_targets["base_price"]
         p_dec = 2 if p0_val >= 50.0 else 4
@@ -2964,18 +3218,6 @@ class SmartNarrowingEngine:
                     r_sum["matched_members"] = ov_info["matched_members"]
             final_rows.append(r_sum)
 
-        consensus = (
-            self.compute_formula_consensus(
-                profile_id=profile_id,
-                parquet_path=parquet_path,
-                chains_for_tf=reference_chains,
-                target_date=t_date,
-                timeframe=tf,
-            )
-            if reference_chains is not None
-            else None
-        )
-
         out_payload: Dict[str, Any] = {
             "query_ms": round((time.perf_counter() - t0) * 1000.0, 2),
             "timeframe": tf,
@@ -3006,6 +3248,7 @@ class SmartNarrowingEngine:
             "final_rows": final_rows,
             "kalshi_targets": kalshi_targets,
             "formula_consensus": consensus,
+            "consensus_sizing": consensus_sizing,
         }
         return out_payload
 
@@ -3241,6 +3484,11 @@ class SmartNarrowingEngine:
         custom_strike: Optional[float] = None,
         timeframe: str = "daily",
         live_implied_spot: Optional[float] = None,
+        reference_chains: Optional[Sequence[Dict[str, Any]]] = None,
+        consensus_sizing_enabled: bool = True,
+        simulator_market_cents: Optional[float] = None,
+        max_order_usd: float = 50.0,
+        bankroll_usd: float = 1000.0,
     ) -> Dict[str, Any]:
         t0 = time.perf_counter()
         tf = _clean_timeframe(timeframe)
@@ -3438,6 +3686,31 @@ class SmartNarrowingEngine:
             include_twins=True,
             live_implied_spot=live_implied_spot,
         )
+        consensus = (
+            self.compute_formula_consensus(
+                profile_id=profile_id,
+                parquet_path=parquet_path,
+                chains_for_tf=reference_chains,
+                target_date=t_date,
+                timeframe=tf,
+            )
+            if reference_chains is not None
+            else None
+        )
+        consensus_sizing = self.build_consensus_sizing_meta(
+            predicted_dir=kalshi_targets["predicted_dir"],
+            is_ensemble=False,
+            ensemble_meta=None,
+            formula_consensus=consensus,
+            consensus_sizing_enabled=consensus_sizing_enabled,
+        )
+        self._annotate_kalshi_targets_consensus_sizing(
+            kalshi_targets=kalshi_targets,
+            consensus_sizing=consensus_sizing,
+            simulator_market_cents=simulator_market_cents,
+            max_order_usd=max_order_usd,
+            bankroll_usd=bankroll_usd,
+        )
 
         safe_page = max(1, int(page))
         safe_size = max(10, min(200, int(page_size)))
@@ -3491,6 +3764,8 @@ class SmartNarrowingEngine:
             },
             "rows": rows_out,
             "kalshi_targets": kalshi_targets,
+            "formula_consensus": consensus,
+            "consensus_sizing": consensus_sizing,
         }
 
     # ---- 3. Week-by-Week, Monthly Rollup & Forward Schedule (100% Day / Week Coverage) ----

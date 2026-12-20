@@ -250,67 +250,123 @@ def compute_recommended_contracts(
     max_order_usd: float = DEFAULT_MAX_ORDER_USD,
     remaining_daily_exposure_usd: float = DEFAULT_MAX_DAILY_EXPOSURE_USD,
     is_maker: bool = False,
+    sizing_multiplier: float = 1.0,
 ) -> Dict[str, Any]:
     """
     Compute recommended contracts from Quarter-Kelly bankroll sizing while strictly respecting
-    `max_order_usd`, `remaining_daily_exposure_usd`, and available `bankroll_usd`.
+    `max_order_usd * sizing_multiplier`, `remaining_daily_exposure_usd`, and available `bankroll_usd`.
+    Keeps `net_edge_cents` and empirical `fair_prob` 100% invariant to `sizing_multiplier`.
     """
+    eff_mult = max(0.0, min(1.0, float(sizing_multiplier))) if not (
+        math.isnan(float(sizing_multiplier)) or math.isinf(float(sizing_multiplier))
+    ) else 1.0
+
     unit_metrics = compute_fee_adjusted_edge_and_kelly(
         fair_prob=fair_prob,
         price_cents=price_cents,
         contracts=1,
         is_maker=is_maker,
     )
+    zero_extra = {
+        "raw_quarter_kelly": 0.0,
+        "raw_quarter_kelly_pct": 0.0,
+        "adjusted_quarter_kelly": 0.0,
+        "adjusted_quarter_kelly_pct": 0.0,
+        "sizing_multiplier": round(eff_mult, 2),
+        "raw_recommended_contracts": 0,
+        "raw_recommended_cost_usd": 0.0,
+        "recommended_contracts": 0,
+        "recommended_cost_usd": 0.0,
+    }
     if price_cents is None or price_cents < 1.0 or price_cents > 99.0:
-        return {**unit_metrics, "recommended_contracts": 0, "recommended_cost_usd": 0.0}
+        return {**unit_metrics, **zero_extra}
 
     price_dollars = round(float(price_cents) / 100.0, 4)
-    # Check asymptotic per-contract net edge before ceiling rounding so multi-contract sizing is exact,
-    # then verify actual integer C has positive net edge and total outlay <= caps.
     fee_rate = 0.0175 if is_maker else 0.07
     asym_eff_cost = price_dollars + fee_rate * price_dollars * (1.0 - price_dollars)
     fp = max(0.0, min(1.0, float(fair_prob)))
     if fp <= asym_eff_cost or asym_eff_cost >= 1.0 or bankroll_usd <= 0:
-        return {**unit_metrics, "recommended_contracts": 0, "recommended_cost_usd": 0.0}
+        return {**unit_metrics, **zero_extra}
 
     asym_qk = 0.25 * ((fp - asym_eff_cost) / (1.0 - asym_eff_cost))
-    usable_cap = max(
-        0.0,
-        min(
-            float(bankroll_usd) * asym_qk,
-            float(max_order_usd),
-            float(remaining_daily_exposure_usd),
-            float(bankroll_usd),
-        ),
-    )
-    cand_c = int(math.floor(usable_cap / price_dollars)) if price_dollars > 0 else 0
-    # Step down if fee pushes total cost above max_order_usd / remaining_daily_exposure_usd / bankroll_usd
-    hard_limit = max(0.0, min(float(max_order_usd), float(remaining_daily_exposure_usd), float(bankroll_usd)))
-    while cand_c > 0:
-        fee_c = (
-            compute_kalshi_maker_fee_dollars(cand_c, price_dollars)
-            if is_maker
-            else compute_kalshi_taker_fee_dollars(cand_c, price_dollars)
-        )
-        total_outlay = round(cand_c * price_dollars + fee_c, 2)
-        eff_c = price_dollars + (fee_c / cand_c)
-        if total_outlay <= hard_limit + 1e-9 and fp > eff_c:
-            sized_metrics = compute_fee_adjusted_edge_and_kelly(
-                fair_prob=fp,
-                price_cents=price_cents,
-                contracts=cand_c,
-                is_maker=is_maker,
-            )
-            return {
-                **sized_metrics,
-                "unit_fee_dollars": unit_metrics["fee_dollars"],
-                "unit_net_edge_cents": unit_metrics["net_edge_cents"],
-                "recommended_contracts": cand_c,
-                "recommended_cost_usd": total_outlay,
-            }
-        cand_c -= 1
 
-    return {**unit_metrics, "recommended_contracts": 0, "recommended_cost_usd": 0.0}
+    def _solve_contracts_for_mult(mult_val: float) -> Tuple[int, float, float]:
+        if mult_val <= 0.0 or price_dollars <= 0.0:
+            return 0, 0.0, 0.0
+        eff_order_cap = float(max_order_usd) * mult_val
+        u_cap = max(
+            0.0,
+            min(
+                float(bankroll_usd) * asym_qk * mult_val,
+                eff_order_cap,
+                float(remaining_daily_exposure_usd),
+                float(bankroll_usd),
+            ),
+        )
+        c_try = int(math.floor(u_cap / price_dollars))
+        h_lim = max(
+            0.0,
+            min(eff_order_cap, float(remaining_daily_exposure_usd), float(bankroll_usd)),
+        )
+        while c_try > 0:
+            f_c = (
+                compute_kalshi_maker_fee_dollars(c_try, price_dollars)
+                if is_maker
+                else compute_kalshi_taker_fee_dollars(c_try, price_dollars)
+            )
+            outlay = round(c_try * price_dollars + f_c, 2)
+            eff_c = price_dollars + (f_c / c_try)
+            if outlay <= h_lim + 1e-9 and fp > eff_c:
+                return c_try, outlay, f_c
+            c_try -= 1
+        return 0, 0.0, 0.0
+
+    raw_c, raw_outlay, _ = _solve_contracts_for_mult(1.0)
+    if raw_c <= 0:
+        return {**unit_metrics, **zero_extra}
+
+    # Anchor Net Edge & Raw Quarter-Kelly strictly to the 1.00x baseline so Net Edge NEVER mutates with multiplier
+    raw_sized_metrics = compute_fee_adjusted_edge_and_kelly(
+        fair_prob=fp,
+        price_cents=price_cents,
+        contracts=raw_c,
+        is_maker=is_maker,
+    )
+    raw_qk = float(raw_sized_metrics["quarter_kelly"])
+    raw_qk_pct = float(raw_sized_metrics["quarter_kelly_pct"])
+    adj_qk = round(raw_qk * eff_mult, 6)
+    adj_qk_pct = round(raw_qk_pct * eff_mult, 2)
+
+    if abs(eff_mult - 1.0) < 1e-9:
+        adj_c, adj_outlay = raw_c, raw_outlay
+        t_fee = raw_sized_metrics["fee_dollars"]
+        m_fee = raw_sized_metrics["maker_fee_dollars"]
+        act_fee = raw_sized_metrics["active_fee_dollars"]
+    else:
+        adj_c, adj_outlay, _ = _solve_contracts_for_mult(eff_mult)
+        t_fee = round(compute_kalshi_taker_fee_dollars(adj_c, price_dollars), 2) if adj_c > 0 else 0.0
+        m_fee = round(compute_kalshi_maker_fee_dollars(adj_c, price_dollars), 2) if adj_c > 0 else 0.0
+        act_fee = m_fee if is_maker else t_fee
+
+    return {
+        **raw_sized_metrics,
+        "fee_dollars": t_fee,
+        "maker_fee_dollars": m_fee,
+        "active_fee_dollars": act_fee,
+        "quarter_kelly": adj_qk,
+        "quarter_kelly_pct": adj_qk_pct,
+        "raw_quarter_kelly": raw_qk,
+        "raw_quarter_kelly_pct": raw_qk_pct,
+        "adjusted_quarter_kelly": adj_qk,
+        "adjusted_quarter_kelly_pct": adj_qk_pct,
+        "sizing_multiplier": round(eff_mult, 2),
+        "unit_fee_dollars": unit_metrics["fee_dollars"],
+        "unit_net_edge_cents": unit_metrics["net_edge_cents"],
+        "raw_recommended_contracts": raw_c,
+        "raw_recommended_cost_usd": raw_outlay,
+        "recommended_contracts": adj_c,
+        "recommended_cost_usd": adj_outlay,
+    }
 
 
 def build_v2_event_order_payload(
@@ -1144,13 +1200,15 @@ class KalshiTradingManager:
         timeframe: str = "daily",
         recompute_targets_fn: Optional[Any] = None,
         now_utc: Optional[datetime.datetime] = None,
+        consensus_sizing: Optional[Dict[str, Any]] = None,
+        consensus_sizing_enabled: bool = True,
     ) -> Dict[str, Any]:
         """
         Fetch live Kalshi markets for `[daily_series, weekly_series]`, enforce strict `timeframe`
         horizon isolation (`daily` <-> `KXGOLDD` + final-24h Friday `KXGOLDW`; `weekly` <-> `KXGOLDW`),
         apply daily stale-sheet `implied_spot_price` `$P_0$` fix while preserving weekly `Week_Open_Price`,
         evaluate exact Excel twin probabilities (`Date < Target`, `N = N_UP + N_DOWN`), and build the
-        70/30 Barbell Strike Recommendation.
+        Consensus-Scaled Quarter-Kelly & Dynamic Barbell Strike Recommendation.
         """
         tf = "weekly" if str(timeframe or "daily").strip().lower() == "weekly" else "daily"
         d_series = (daily_series or "KXGOLDD").strip().upper()
@@ -1497,6 +1555,53 @@ class KalshiTradingManager:
         today_exposure = self._compute_today_exposure_usd(mode="live" if is_live_mode else "dry_run")
         remaining_daily_exp = max(0.0, cfg["max_daily_exposure_usd"] - today_exposure)
 
+        # Resolve active Consensus-Scaled Quarter-Kelly & Dynamic Barbell Split metadata
+        raw_cs = consensus_sizing or kalshi_targets.get("consensus_sizing") or {}
+        cs_enabled = bool(consensus_sizing_enabled)
+        raw_tier = str(raw_cs.get("tier") or "FULL").upper()
+        raw_mult_val = float(raw_cs.get("raw_multiplier") if raw_cs.get("raw_multiplier") is not None else 1.0)
+        raw_anchor_w = int(
+            raw_cs.get("raw_anchor_weight_pct")
+            if raw_cs.get("raw_anchor_weight_pct") is not None
+            else 70
+        )
+        raw_sniper_w = int(
+            raw_cs.get("raw_sniper_weight_pct")
+            if raw_cs.get("raw_sniper_weight_pct") is not None
+            else 30
+        )
+        eff_mult = round(raw_mult_val if cs_enabled else 1.0, 2)
+        eff_anchor_w = raw_anchor_w if cs_enabled else 70
+        eff_sniper_w = raw_sniper_w if cs_enabled else 30
+        eff_split_lbl = f"{eff_anchor_w}/{eff_sniper_w}"
+
+        base_badge = str(
+            raw_cs.get("badge_text")
+            or "توافق کامل ★ · سایز ۱۰۰٪ (1.00x) · باربل ۷۰/۳۰"
+        )
+        eff_cs: Dict[str, Any] = {
+            **raw_cs,
+            "enabled": cs_enabled,
+            "consensus_sizing_enabled": cs_enabled,
+            "tier": raw_tier,
+            "predicted_dir": predicted_dir,
+            "raw_multiplier": round(raw_mult_val, 2),
+            "effective_multiplier": eff_mult,
+            "multiplier": eff_mult,
+            "raw_anchor_weight_pct": raw_anchor_w,
+            "raw_sniper_weight_pct": raw_sniper_w,
+            "anchor_weight_pct": eff_anchor_w,
+            "sniper_weight_pct": eff_sniper_w,
+            "raw_barbell_split_label": f"{raw_anchor_w}/{raw_sniper_w}",
+            "barbell_split_label": eff_split_lbl,
+            "badge_text": base_badge,
+            "effective_badge_text": (
+                base_badge
+                if cs_enabled
+                else f"ضریب هوشمند غیرفعال · سایز ۱۰۰٪ (1.00x) · باربل ۷۰/۳۰ [وضعیت توافق: {raw_tier}]"
+            ),
+        }
+
         # Evaluate every real Kalshi market against the Excel twin distribution
         tp1_price = (kalshi_targets.get("tp1") or {}).get("price")
         tp2_price = (kalshi_targets.get("tp2") or {}).get("price")
@@ -1524,6 +1629,7 @@ class KalshiTradingManager:
                 max_order_usd=cfg["max_order_usd"],
                 remaining_daily_exposure_usd=remaining_daily_exp,
                 is_maker=False,
+                sizing_multiplier=eff_mult,
             )
             no_eval = compute_recommended_contracts(
                 fair_prob=fair_no_prob,
@@ -1532,6 +1638,7 @@ class KalshiTradingManager:
                 max_order_usd=cfg["max_order_usd"],
                 remaining_daily_exposure_usd=remaining_daily_exp,
                 is_maker=False,
+                sizing_multiplier=eff_mult,
             )
 
             # Proximity tags to P0 / TP1 / TP2 / TP3
@@ -1547,6 +1654,9 @@ class KalshiTradingManager:
             if tp3_price is not None and abs(k_val - float(tp3_price)) <= tol_tag:
                 tags.append("TP3")
 
+            sig_eval = yes_eval if recommended_side == "YES" else no_eval
+            sig_fair_cents = fair_yes_cents if recommended_side == "YES" else fair_no_cents
+
             enriched_markets.append(
                 {
                     **m,
@@ -1557,10 +1667,17 @@ class KalshiTradingManager:
                     "fair_no_prob": round(fair_no_prob, 6),
                     "fair_yes_cents": fair_yes_cents,
                     "fair_no_cents": fair_no_cents,
+                    "fair_value_cents": sig_fair_cents,
+                    "net_edge_cents": sig_eval["net_edge_cents"],
+                    "raw_quarter_kelly_pct": sig_eval["raw_quarter_kelly_pct"],
+                    "adjusted_quarter_kelly_pct": sig_eval["adjusted_quarter_kelly_pct"],
+                    "raw_recommended_contracts": sig_eval["raw_recommended_contracts"],
+                    "recommended_contracts": sig_eval["recommended_contracts"],
+                    "sizing_multiplier": eff_mult,
                     "yes_metrics": yes_eval,
                     "no_metrics": no_eval,
                     "signal_side": recommended_side,
-                    "signal_metrics": yes_eval if recommended_side == "YES" else no_eval,
+                    "signal_metrics": sig_eval,
                     "tags": tags,
                 }
             )
@@ -1573,6 +1690,7 @@ class KalshiTradingManager:
             bankroll_usd=active_bankroll,
             max_order_usd=cfg["max_order_usd"],
             remaining_daily_exposure_usd=remaining_daily_exp,
+            consensus_sizing=eff_cs,
         )
 
         blocked_tkr_lbl = (blocked_weekly_event or {}).get("event_ticker") or w_series
@@ -1618,10 +1736,15 @@ class KalshiTradingManager:
             "total_twins": n_twins,
             "up_twins": int(kalshi_targets.get("up_twins") or 0),
             "down_twins": int(kalshi_targets.get("down_twins") or 0),
+            "consensus_sizing_enabled": cs_enabled,
+            "consensus_sizing": eff_cs,
             "sizing_context": {
                 "mode": "live" if is_live_mode else "dry_run",
                 "bankroll_usd": round(active_bankroll, 2),
                 "max_order_usd": cfg["max_order_usd"],
+                "effective_max_order_usd": round(cfg["max_order_usd"] * eff_mult, 2),
+                "sizing_multiplier": eff_mult,
+                "barbell_split_label": eff_split_lbl,
                 "max_daily_exposure_usd": cfg["max_daily_exposure_usd"],
                 "today_exposure_usd": round(today_exposure, 2),
                 "remaining_daily_exposure_usd": round(remaining_daily_exp, 2),
@@ -1640,13 +1763,28 @@ class KalshiTradingManager:
         bankroll_usd: float,
         max_order_usd: float,
         remaining_daily_exposure_usd: float,
+        consensus_sizing: Optional[Dict[str, Any]] = None,
     ) -> Dict[str, Any]:
         """
-        Automatic 70/30 Barbell Strike Selector on real open Kalshi markets in `predicted_dir`
+        Consensus-Scaled Dynamic Barbell Strike Selector on real open Kalshi markets in `predicted_dir`
         (`YES` for `UP`, `NO` for `DOWN`) strictly requiring `net_edge_cents > 0`:
-          - Leg 1 (`TP1 Safe Anchor — 70% budget`): closest real Kalshi strike to `TP1` (preferring 55%-85% win prob & highest Net Edge).
-          - Leg 2 (`TP3 Sniper — 30% budget`): closest cheap Kalshi strike (`5¢..35¢`) to `TP3` with high R/R and `Net Edge > 0`.
+          - FULL       (1.00x): 70% Anchor (TP1) / 30% Sniper (TP3)
+          - STRONG     (0.80x): 80% Anchor (TP1) / 20% Sniper (TP3)
+          - CAUTIOUS   (0.50x): 85% Anchor (TP1) / 15% Sniper (TP3)
+          - CONTRARIAN (0.25x): 100% Anchor (TP1) / 0% Sniper (0 Sniper contracts; defensive Anchor-only)
         """
+        fa_digits = str.maketrans("0123456789", "۰۱۲۳۴۵۶۷۸۹")
+
+        def _fa_pct(val: int) -> str:
+            return f"{str(int(val)).translate(fa_digits)}٪"
+
+        cs = consensus_sizing or {}
+        eff_mult = float(cs.get("effective_multiplier") if cs.get("effective_multiplier") is not None else 1.0)
+        eff_mult = max(0.0, min(1.0, eff_mult))
+        target_anchor_pct = int(cs.get("anchor_weight_pct") if cs.get("anchor_weight_pct") is not None else 70)
+        target_sniper_pct = int(cs.get("sniper_weight_pct") if cs.get("sniper_weight_pct") is not None else 30)
+        split_label = f"{target_anchor_pct}/{target_sniper_pct}"
+
         side = "NO" if predicted_dir == "DOWN" else "YES"
         pos_candidates: List[Dict[str, Any]] = []
 
@@ -1681,14 +1819,24 @@ class KalshiTradingManager:
                 "available": False,
                 "side": side,
                 "reason": "در حال حاضر هیچ استرایک بازی با برتری خالص مثبت (+Net Edge پس از کارمزد) در این رویداد یافت نشد.",
+                "anchor_weight_pct": target_anchor_pct,
+                "sniper_weight_pct": target_sniper_pct,
+                "split_label": split_label,
+                "sizing_multiplier": round(eff_mult, 2),
+                "raw_budget_usd": 0.0,
+                "recommended_budget_usd": 0.0,
+                "anchor_contracts": 0,
+                "sniper_contracts": 0,
+                "consensus_sizing": cs or None,
                 "safe_anchor": None,
                 "sniper_leg": None,
                 "total_cost_usd": 0.0,
                 "total_fee_usd": 0.0,
                 "total_max_payout_usd": 0.0,
+                "total_max_profit_usd": 0.0,
             }
 
-        # Leg 1: Safe Anchor (70% budget) — prefer 55%..85% win prob closest to TP1, else closest to TP1 / highest Net Edge
+        # Leg 1: Safe Anchor — prefer 55%..85% win prob closest to TP1, else closest to TP1 / highest Net Edge
         anchor_band = [c for c in pos_candidates if 0.55 <= c["fair_prob"] <= 0.85]
         anchor_pool = anchor_band if anchor_band else pos_candidates
         if tp1_price is not None:
@@ -1702,13 +1850,12 @@ class KalshiTradingManager:
         else:
             anchor_pick = max(anchor_pool, key=lambda c: c["net_edge_cents"])
 
-        # Leg 2: Sniper (30% budget) — distinct ticker, cheap 5¢..35¢ closest to TP3 with high R/R
+        # Leg 2: Sniper — distinct ticker, cheap 5¢..35¢ closest to TP3 with high R/R
         remaining_cands = [
             c for c in pos_candidates if c["market"]["ticker"] != anchor_pick["market"]["ticker"]
         ]
         cheap_sniper_pool = [c for c in remaining_cands if 5.0 <= c["ask_cents"] <= 35.0]
         if not cheap_sniper_pool:
-            # Fallback to more OTM than anchor
             cheap_sniper_pool = [
                 c for c in remaining_cands if c["ask_cents"] <= anchor_pick["ask_cents"]
             ] or remaining_cands
@@ -1729,48 +1876,87 @@ class KalshiTradingManager:
                     key=lambda c: c["net_edge_cents"] / max(1.0, c["ask_cents"]),
                 )
 
-        # Compute combined Quarter-Kelly Barbell budget (70% Anchor / 30% Sniper) respecting caps
-        qk_anchor = float(anchor_pick["metrics"]["quarter_kelly"])
-        qk_sniper = float(sniper_pick["metrics"]["quarter_kelly"]) if sniper_pick else 0.0
-        blended_qk = (0.70 * qk_anchor + 0.30 * qk_sniper) if sniper_pick else qk_anchor
-        total_barbell_budget = max(
-            0.0,
-            min(
-                bankroll_usd * blended_qk,
-                max_order_usd * (2.0 if sniper_pick else 1.0),
-                remaining_daily_exposure_usd,
-                bankroll_usd,
-            ),
+        # Compute baseline 1.00x (70/30) Raw Barbell Budget using unscaled raw_quarter_kelly,
+        # capped strictly by `max_order_usd` so the total Barbell basket never exceeds `max_order_usd`,
+        # then scale cleanly by `eff_mult` (so 0.50x halves the Barbell budget verbatim!).
+        raw_qk_anchor = float(
+            anchor_pick["metrics"].get("raw_quarter_kelly", anchor_pick["metrics"]["quarter_kelly"])
         )
+        raw_qk_sniper = (
+            float(sniper_pick["metrics"].get("raw_quarter_kelly", sniper_pick["metrics"]["quarter_kelly"]))
+            if sniper_pick
+            else 0.0
+        )
+        raw_blended_qk = (0.70 * raw_qk_anchor + 0.30 * raw_qk_sniper) if sniper_pick else raw_qk_anchor
+        hard_basket_cap = max(
+            0.0,
+            min(float(max_order_usd), float(remaining_daily_exposure_usd), float(bankroll_usd)),
+        )
+        raw_total_budget = round(
+            max(0.0, min(float(bankroll_usd) * raw_blended_qk, hard_basket_cap)),
+            2,
+        )
+        total_barbell_budget = round(raw_total_budget * eff_mult, 2)
 
-        def _build_leg(pick: Optional[Dict[str, Any]], weight: float, role_code: str, role_title: str) -> Optional[Dict[str, Any]]:
-            if not pick:
+        def _solve_leg_contracts(pick: Dict[str, Any], leg_budget_usd: float, max_leg_cap_usd: float) -> int:
+            p_c = int(round(pick["ask_cents"]))
+            p_d = round(p_c / 100.0, 4)
+            if p_d <= 0 or leg_budget_usd <= 0 or max_leg_cap_usd <= 0:
+                return 0
+            eff_cap = min(leg_budget_usd, max_leg_cap_usd)
+            cnt_try = max(1, int(math.floor(eff_cap / p_d))) if eff_cap >= p_d else 1
+            while cnt_try > 1:
+                f_chk = compute_kalshi_taker_fee_dollars(cnt_try, p_d)
+                if cnt_try * p_d + f_chk <= eff_cap + 1e-9:
+                    break
+                cnt_try -= 1
+            f_final = compute_kalshi_taker_fee_dollars(cnt_try, p_d)
+            if cnt_try * p_d + f_final > max_leg_cap_usd + 1e-9:
+                return 0
+            return cnt_try
+
+        def _build_leg(
+            pick: Optional[Dict[str, Any]],
+            weight_pct: int,
+            raw_weight_pct: int,
+            role_code: str,
+            role_title: str,
+            remaining_basket_cap_usd: float,
+        ) -> Optional[Dict[str, Any]]:
+            if not pick or weight_pct <= 0:
                 return None
             p_cents = int(round(pick["ask_cents"]))
             p_dollars = round(p_cents / 100.0, 4)
-            leg_cap = min(total_barbell_budget * weight, max_order_usd, remaining_daily_exposure_usd)
-            cnt = max(1, int(math.floor(leg_cap / p_dollars))) if leg_cap >= p_dollars else 1
-            while cnt > 1:
-                fee_chk = compute_kalshi_taker_fee_dollars(cnt, p_dollars)
-                if cnt * p_dollars + fee_chk <= min(max_order_usd, remaining_daily_exposure_usd) + 1e-9:
-                    break
-                cnt -= 1
+            leg_budget = total_barbell_budget * (weight_pct / 100.0)
+            max_leg_cap = min(max_order_usd, remaining_daily_exposure_usd, remaining_basket_cap_usd)
+            cnt = _solve_leg_contracts(pick, leg_budget, max_leg_cap)
+            if cnt <= 0:
+                return None
+
+            raw_cnt = _solve_leg_contracts(
+                pick,
+                raw_total_budget * (raw_weight_pct / 100.0),
+                min(max_order_usd, remaining_daily_exposure_usd),
+            )
             fee_usd = compute_kalshi_taker_fee_dollars(cnt, p_dollars)
             cost_usd = round(cnt * p_dollars + fee_usd, 2)
-            # Verify strict positive net edge at final contract count
             leg_eval = compute_fee_adjusted_edge_and_kelly(
                 fair_prob=pick["fair_prob"],
                 price_cents=p_cents,
                 contracts=cnt,
                 is_maker=False,
             )
-            if not leg_eval["is_positive_net_edge"] or cost_usd > min(max_order_usd, remaining_daily_exposure_usd) + 1e-9:
+            if not leg_eval["is_positive_net_edge"] or cost_usd > max_leg_cap + 1e-9:
                 return None
+
+            raw_qk_pct = float(pick["metrics"].get("raw_quarter_kelly_pct", leg_eval["quarter_kelly_pct"]))
+            adj_qk_pct = round(raw_qk_pct * eff_mult, 2)
             suggested_tp = min(99, max(p_cents + 1, int(round(pick["fair_cents"]))))
             return {
                 "role": role_code,
                 "role_label": role_title,
-                "weight_pct": int(round(weight * 100)),
+                "weight_pct": int(weight_pct),
+                "raw_weight_pct": int(raw_weight_pct),
                 "ticker": pick["market"]["ticker"],
                 "event_ticker": pick["market"]["event_ticker"],
                 "strike_type": pick["market"]["strike_type"],
@@ -1781,13 +1967,16 @@ class KalshiTradingManager:
                 "price_cents": p_cents,
                 "fair_cents": pick["fair_cents"],
                 "auto_tp_cents": suggested_tp,
+                "raw_contracts": max(cnt, raw_cnt),
                 "contracts": cnt,
                 "fee_dollars": round(fee_usd, 2),
                 "total_cost_usd": cost_usd,
                 "max_payout_usd": round(float(cnt), 2),
                 "max_profit_usd": round(float(cnt) - cost_usd, 2),
-                "net_edge_cents": leg_eval["net_edge_cents"],
-                "quarter_kelly_pct": leg_eval["quarter_kelly_pct"],
+                "net_edge_cents": pick["metrics"]["net_edge_cents"],
+                "raw_quarter_kelly_pct": raw_qk_pct,
+                "adjusted_quarter_kelly_pct": adj_qk_pct,
+                "quarter_kelly_pct": adj_qk_pct,
                 "win_twins": (
                     pick["market"]["yes_win_count"]
                     if side == "YES"
@@ -1796,11 +1985,39 @@ class KalshiTradingManager:
                 "total_twins": pick["market"]["total_twins"],
             }
 
-        anchor_weight = 0.70 if sniper_pick else 1.0
-        anchor_leg = _build_leg(anchor_pick, anchor_weight, "safe_anchor", "پایه ۱ · لنگر امن (۷۰٪ · نزدیک TP1)")
+        # In 100/0 CONTRARIAN mode (`target_sniper_pct == 0`), Sniper receives 0 contracts and 100% goes to Anchor
+        has_active_sniper = bool(sniper_pick is not None and target_sniper_pct > 0)
+        eff_anchor_pct = target_anchor_pct if has_active_sniper else 100
+        eff_sniper_pct = target_sniper_pct if has_active_sniper else 0
+        raw_anchor_ref_pct = 70 if sniper_pick is not None else 100
+
+        anchor_title = (
+            f"پایه ۱ · لنگر امن دفاعی ({_fa_pct(eff_anchor_pct)} · تمرکز کامل روی TP1)"
+            if target_sniper_pct == 0
+            else f"پایه ۱ · لنگر امن ({_fa_pct(eff_anchor_pct)} · نزدیک TP1)"
+        )
+        anchor_leg = _build_leg(
+            anchor_pick,
+            eff_anchor_pct,
+            raw_anchor_ref_pct,
+            "safe_anchor",
+            anchor_title,
+            hard_basket_cap,
+        )
+        rem_after_anchor = max(
+            0.0,
+            hard_basket_cap - (anchor_leg["total_cost_usd"] if anchor_leg else 0.0),
+        )
         sniper_leg = (
-            _build_leg(sniper_pick, 0.30, "sniper", "پایه ۲ · اسنایپر (۳۰٪ · نزدیک TP3)")
-            if sniper_pick
+            _build_leg(
+                sniper_pick,
+                eff_sniper_pct,
+                30,
+                "sniper",
+                f"پایه ۲ · اسنایپر ({_fa_pct(eff_sniper_pct)} · نزدیک TP3)",
+                rem_after_anchor,
+            )
+            if has_active_sniper
             else None
         )
 
@@ -1809,6 +2026,17 @@ class KalshiTradingManager:
             "available": len(legs) > 0,
             "side": side,
             "reason": None,
+            "anchor_weight_pct": target_anchor_pct,
+            "sniper_weight_pct": target_sniper_pct,
+            "split_label": split_label,
+            "sizing_multiplier": round(eff_mult, 2),
+            "raw_budget_usd": raw_total_budget,
+            "recommended_budget_usd": total_barbell_budget,
+            "anchor_budget_usd": round(total_barbell_budget * (eff_anchor_pct / 100.0), 2),
+            "sniper_budget_usd": round(total_barbell_budget * (eff_sniper_pct / 100.0), 2),
+            "anchor_contracts": int(anchor_leg["contracts"]) if anchor_leg else 0,
+            "sniper_contracts": int(sniper_leg["contracts"]) if sniper_leg else 0,
+            "consensus_sizing": cs or None,
             "safe_anchor": anchor_leg,
             "sniper_leg": sniper_leg,
             "total_cost_usd": round(sum(lg["total_cost_usd"] for lg in legs), 2),

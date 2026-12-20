@@ -218,12 +218,12 @@ export const App: React.FC = () => {
 
   // Fallback starter steps when user selects an empty discovery slot before saving into it
   const starterBuiltinSteps = useMemo(() => {
-    const base = chains.find((c) => c.locked_builtin) || chains[0];
+    const base = chains.find((c) => c.locked_builtin && !c.is_ensemble) || chains[0];
     return base?.steps || [];
   }, [chains]);
 
   const effectiveSteps = useMemo<ChainStep[]>(() => {
-    if (!activeChain) return [];
+    if (!activeChain || activeChain.is_ensemble) return [];
     if (workingDraft && workingDraft.chainId === activeChain.id) {
       return workingDraft.steps;
     }
@@ -256,6 +256,7 @@ export const App: React.FC = () => {
     try {
       const res = await api.runAutoNarrowing({
         profile_id: activeProfileId,
+        chain_id: activeChain.id,
         timeframe,
         target_date: targetDate,
         include_today: false,
@@ -263,7 +264,7 @@ export const App: React.FC = () => {
         max_cap: activeChain.max_cap ?? null,
         order_mode: effectiveOrderMode,
         method_badge: activeChain.method_badge,
-        steps: effectiveSteps,
+        steps: activeChain.is_ensemble ? undefined : effectiveSteps,
       });
       setAutoData(res);
     } catch (err: unknown) {
@@ -290,13 +291,14 @@ export const App: React.FC = () => {
     try {
       const res = await api.getWeeklySchedule({
         profile_id: activeProfileId,
+        chain_id: activeChain.id,
         timeframe,
         window: weeklyWindow,
         min_samples: minSamples,
         max_cap: activeChain.max_cap ?? null,
         order_mode: effectiveOrderMode,
         include_pending_52: includePending52,
-        steps: effectiveSteps,
+        steps: activeChain.is_ensemble ? undefined : effectiveSteps,
         scaling_mode: kalshiScalingMode,
       });
       setWeeklyData(res);
@@ -363,7 +365,7 @@ export const App: React.FC = () => {
 
   // Copy applied steps of the active Priority Chain on Target Day/Week T directly into Manual Excel AutoFilters!
   const handleCopyChainToManualFilters = useCallback(() => {
-    if (!autoData) return;
+    if (!autoData || autoData.is_ensemble || activeChain?.is_ensemble) return;
     const appliedSteps = autoData.steps.filter((s) => s.status === 'APPLIED');
     let nextDayFilter = 'ALL';
     const nextFilters: ManualFilterInput[] = [];
@@ -406,7 +408,7 @@ export const App: React.FC = () => {
     notify(
       `${appliedSteps.length} پله اعمال‌شده ${timeframe === 'weekly' ? 'هفته' : 'روز'} ${autoData.target_date} (${autoData.up_count}U/${autoData.down_count}D) به پنل فیلتر دستی AutoFilter منتقل شد.`
     );
-  }, [autoData, extraCols, timeframe, notify]);
+  }, [autoData, activeChain?.is_ensemble, extraCols, timeframe, notify]);
 
   const handleSync = async () => {
     setIsSyncing(true);
@@ -491,7 +493,7 @@ export const App: React.FC = () => {
       min_samples?: number;
       order_mode?: 'priority' | 'largest_freq';
     }) => {
-      if (!activeChain) return;
+      if (!activeChain || activeChain.is_ensemble) return;
       const nextSteps = patch.steps ?? effectiveSteps;
       const nextOrderMode = patch.order_mode ?? effectiveOrderMode;
       const nextMinSamples = patch.min_samples ?? minSamples;
@@ -530,6 +532,7 @@ export const App: React.FC = () => {
     try {
       await api.downloadXlsx({
         profile_id: activeProfileId,
+        chain_id: activeChain?.id,
         timeframe,
         filters: manualFilters,
         target_date: targetDate,
@@ -561,7 +564,10 @@ export const App: React.FC = () => {
 
   const activeProfile = profiles.find((p) => p.id === activeProfileId) || null;
   const isLockedDraftModified = Boolean(
-    activeChain?.locked_builtin && workingDraft && workingDraft.chainId === activeChain.id
+    activeChain?.locked_builtin &&
+      !activeChain?.is_ensemble &&
+      workingDraft &&
+      workingDraft.chainId === activeChain.id
   );
 
   return (
@@ -617,6 +623,7 @@ export const App: React.FC = () => {
             columnDefaults={colDefaultsByTf[timeframe]}
             chains={chains}
             activeChain={activeChain}
+            liveAuto={autoData}
             workingSteps={effectiveSteps}
             workingOrderMode={effectiveOrderMode}
             isLockedDraftModified={isLockedDraftModified}
@@ -693,6 +700,10 @@ export const App: React.FC = () => {
           {activeTab === 'auto' && (
             <AutoRunTab
               timeframe={timeframe}
+              activeChainId={activeChain?.id}
+              onSelectChainId={(cid) => {
+                handleSaveChain({ chain_id: cid }).catch(() => {});
+              }}
               onSwitchTimeframe={handleSwitchTimeframe}
               targetDate={targetDate}
               onChangeTargetDate={handleSelectTargetDate}
@@ -734,6 +745,7 @@ export const App: React.FC = () => {
             <PriorityOptimizerTab
               profileId={activeProfileId}
               timeframe={timeframe}
+              targetDate={targetDate}
               allColumns={allColumns}
               activeChain={activeChain}
               chains={chains}

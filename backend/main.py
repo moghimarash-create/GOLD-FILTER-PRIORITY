@@ -7,7 +7,7 @@ import hmac
 import json
 import os
 from pathlib import Path
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Tuple
 
 import duckdb
 from fastapi import FastAPI, File, Form, HTTPException, Query, Request, UploadFile
@@ -405,6 +405,7 @@ class ChainStepModel(BaseModel):
 
 class ChainSaveRequest(BaseModel):
     chain_id: Optional[str] = None
+    active_chain_id: Optional[str] = None
     name: Optional[str] = None
     method_badge: Optional[str] = None
     order_mode: Optional[str] = None
@@ -448,6 +449,7 @@ class ManualDayQueryRequest(BaseModel):
 
 class AutoRunRequest(BaseModel):
     profile_id: Optional[str] = None
+    chain_id: Optional[str] = None
     target_date: Optional[str] = None
     include_today: bool = False
     min_samples: Optional[int] = None
@@ -464,6 +466,7 @@ class AutoRunRequest(BaseModel):
 
 class WeeklyScheduleRequest(BaseModel):
     profile_id: Optional[str] = None
+    chain_id: Optional[str] = None
     window: str = "1m"
     min_samples: Optional[int] = None
     max_cap: Optional[int] = None
@@ -487,6 +490,7 @@ class OptimizerRequest(BaseModel):
 
 class WorkbenchQueryRequest(BaseModel):
     profile_id: Optional[str] = None
+    chain_id: Optional[str] = None
     filters: List[FilterStepModel] = Field(default_factory=list)
     target_date: Optional[str] = None
     walk_forward: bool = False
@@ -1119,21 +1123,49 @@ def create_app(data_dir: Optional[Path] = None) -> FastAPI:
         dumped_filters = [f.model_dump() for f in payload.filters]
         is_weekly = str(payload.timeframe or "daily").strip().lower() == "weekly"
         eff_tf = "weekly" if is_weekly else "daily"
-        manual_kalshi = smart_engine.query_manual_day(
-            profile_id=prof["id"],
-            parquet_path=pq_path,
-            conn=None,
-            tbl="",
-            target_date=payload.target_date,
-            day_filter=payload.day_filter or "ALL",
-            include_today=not payload.walk_forward,
-            filters=dumped_filters,
-            custom_base_price=payload.custom_base_price,
-            scaling_mode=payload.scaling_mode,
-            strike_step=payload.strike_step,
-            custom_strike=payload.custom_strike,
-            timeframe=eff_tf,
-        ).get("kalshi_targets")
+
+        chains_state = storage.load_chains_state(timeframe=eff_tf)
+        req_chain = (
+            next((c for c in chains_state["all_chains"] if c["id"] == payload.chain_id), None)
+            if payload.chain_id
+            else chains_state["active_chain"]
+        )
+        override_orders: Optional[List[int]] = None
+        if not dumped_filters and req_chain and req_chain.get("is_ensemble"):
+            auto_exp = smart_engine.run_auto_for_target(
+                profile_id=prof["id"],
+                parquet_path=pq_path,
+                conn=None,
+                tbl="",
+                target_date=payload.target_date,
+                chain_steps=[],
+                include_today=False,
+                custom_base_price=payload.custom_base_price,
+                scaling_mode=payload.scaling_mode,
+                strike_step=payload.strike_step,
+                custom_strike=payload.custom_strike,
+                timeframe=eff_tf,
+                reference_chains=chains_state["chains"],
+                ensemble_id=req_chain["id"],
+            )
+            export_kalshi = auto_exp.get("kalshi_targets")
+            override_orders = auto_exp.get("matched_row_orders")
+        else:
+            export_kalshi = smart_engine.query_manual_day(
+                profile_id=prof["id"],
+                parquet_path=pq_path,
+                conn=None,
+                tbl="",
+                target_date=payload.target_date,
+                day_filter=payload.day_filter or "ALL",
+                include_today=not payload.walk_forward,
+                filters=dumped_filters,
+                custom_base_price=payload.custom_base_price,
+                scaling_mode=payload.scaling_mode,
+                strike_step=payload.strike_step,
+                custom_strike=payload.custom_strike,
+                timeframe=eff_tf,
+            ).get("kalshi_targets")
 
         xlsx_bytes = engine.export_filtered_xlsx(
             profile=prof,
@@ -1144,7 +1176,8 @@ def create_app(data_dir: Optional[Path] = None) -> FastAPI:
             walk_forward=payload.walk_forward,
             daily_only=payload.daily_only and not is_weekly,
             weekly_only=is_weekly,
-            kalshi_targets=manual_kalshi,
+            kalshi_targets=export_kalshi,
+            override_row_orders=override_orders,
         )
         t_str = (payload.target_date or "latest").replace("-", "")
         tf_tag = "_WEEKLY" if is_weekly else ""
@@ -1183,6 +1216,27 @@ def create_app(data_dir: Optional[Path] = None) -> FastAPI:
             **st,
         }
 
+    def _resolve_target_chain_for_run(
+        chains_state: Dict[str, Any],
+        requested_chain_id: Optional[str],
+        explicit_steps: Optional[List[Any]],
+    ) -> Tuple[Dict[str, Any], Optional[str]]:
+        active_ch = chains_state["active_chain"]
+        if requested_chain_id:
+            found = next(
+                (c for c in chains_state["all_chains"] if c["id"] == requested_chain_id),
+                None,
+            )
+            target_ch = found or active_ch
+        else:
+            target_ch = active_ch
+
+        if target_ch.get("is_ensemble") and (
+            requested_chain_id == target_ch["id"] or not explicit_steps
+        ):
+            return target_ch, str(target_ch["id"])
+        return target_ch, None
+
     @app.get("/api/priority-chains")
     @app.get("/api/chains")
     def api_get_priority_chains(
@@ -1195,9 +1249,10 @@ def create_app(data_dir: Optional[Path] = None) -> FastAPI:
     @app.post("/api/chains")
     def api_save_priority_chain(payload: ChainSaveRequest) -> Dict[str, Any]:
         steps_dumped = [s.model_dump() for s in payload.steps] if payload.steps is not None else None
+        eff_chain_id = payload.chain_id or payload.active_chain_id
         try:
             state = storage.save_chain_or_activate(
-                chain_id=payload.chain_id,
+                chain_id=eff_chain_id,
                 name=payload.name,
                 method_badge=payload.method_badge,
                 order_mode=payload.order_mode,
@@ -1225,6 +1280,48 @@ def create_app(data_dir: Optional[Path] = None) -> FastAPI:
             col_defaults = {}
         return {"ok": True, "column_defaults": col_defaults, **state}
 
+    @app.put("/api/priority-chains")
+    @app.put("/api/chains")
+    def api_put_priority_chain_root(payload: ChainSaveRequest) -> Dict[str, Any]:
+        from .smart_narrowing import ALL_BUILTIN_CHAIN_IDS, ALL_ENSEMBLE_CHAIN_IDS
+
+        eff_chain_id = payload.chain_id or payload.active_chain_id
+        if eff_chain_id and (
+            eff_chain_id in ALL_BUILTIN_CHAIN_IDS or eff_chain_id in ALL_ENSEMBLE_CHAIN_IDS
+        ):
+            raise HTTPException(
+                status_code=400,
+                detail="فرمول‌های پایه و توافقی قفل هستند و قابل بازنویسی در PUT نمی‌باشند.",
+            )
+        return api_save_priority_chain(payload)
+
+    @app.put("/api/priority-chains/{chain_id}")
+    @app.put("/api/chains/{chain_id}")
+    def api_put_priority_chain_by_id(
+        chain_id: str,
+        payload: Optional[ChainSaveRequest] = None,
+    ) -> Dict[str, Any]:
+        from .smart_narrowing import ALL_BUILTIN_CHAIN_IDS, ALL_ENSEMBLE_CHAIN_IDS
+
+        if chain_id in ALL_BUILTIN_CHAIN_IDS or chain_id in ALL_ENSEMBLE_CHAIN_IDS:
+            raise HTTPException(
+                status_code=400,
+                detail="فرمول‌های پایه و توافقی قفل هستند و قابل بازنویسی در PUT نمی‌باشند.",
+            )
+        eff_payload = payload or ChainSaveRequest(chain_id=chain_id)
+        eff_payload.chain_id = chain_id
+        return api_save_priority_chain(eff_payload)
+
+    @app.delete("/api/priority-chains/{chain_id}")
+    @app.delete("/api/chains/{chain_id}")
+    def api_delete_priority_chain_by_id(
+        chain_id: str,
+        timeframe: str = Query(default="daily"),
+    ) -> Dict[str, Any]:
+        return api_save_priority_chain(
+            ChainSaveRequest(delete_chain_id=chain_id, timeframe=timeframe)
+        )
+
     @app.get("/api/priority-chains/consensus")
     @app.get("/api/chains/consensus")
     def api_get_formula_consensus(
@@ -1240,6 +1337,25 @@ def create_app(data_dir: Optional[Path] = None) -> FastAPI:
             chains_for_tf=chains_state["chains"],
             target_date=target_date,
             timeframe=timeframe,
+        )
+        return {"ok": True, "profile_id": prof["id"], **res}
+
+    @app.get("/api/ensemble-leaderboard")
+    def api_get_ensemble_leaderboard(
+        profile_id: Optional[str] = Query(default=None),
+        timeframe: str = Query(default="daily"),
+        target_date: Optional[str] = Query(default=None),
+        include_self: bool = Query(default=False),
+    ) -> Dict[str, Any]:
+        prof, pq_path = _resolve_active_parquet(profile_id)
+        chains_state = storage.load_chains_state(timeframe=timeframe)
+        res = smart_engine.compute_ensemble_leaderboard(
+            profile_id=prof["id"],
+            parquet_path=pq_path,
+            chains_for_tf=chains_state["chains"],
+            timeframe=timeframe,
+            target_date=target_date,
+            include_self=include_self,
         )
         return {"ok": True, "profile_id": prof["id"], **res}
 
@@ -1310,21 +1426,23 @@ def create_app(data_dir: Optional[Path] = None) -> FastAPI:
     def api_auto_run(payload: AutoRunRequest) -> Dict[str, Any]:
         prof, pq_path = _resolve_active_parquet(payload.profile_id)
         chains_state = storage.load_chains_state(timeframe=payload.timeframe)
-        active_chain = chains_state["active_chain"]
+        target_chain, ens_id = _resolve_target_chain_for_run(
+            chains_state, payload.chain_id, payload.steps
+        )
         fallback_builtin = next(
-            (c for c in chains_state["chains"] if c.get("locked_builtin")),
-            active_chain,
+            (c for c in chains_state["chains"] if c.get("locked_builtin") and not c.get("is_ensemble")),
+            target_chain,
         )
         default_steps = (
             fallback_builtin["steps"]
-            if (active_chain.get("is_empty") and not active_chain.get("steps"))
-            else active_chain["steps"]
+            if (target_chain.get("is_empty") and not target_chain.get("steps"))
+            else target_chain["steps"]
         )
         steps = [s.model_dump() for s in payload.steps] if payload.steps is not None else default_steps
-        min_s = payload.min_samples if payload.min_samples is not None else active_chain.get("min_samples", 5)
-        max_c = payload.max_cap if payload.max_cap is not None else active_chain.get("max_cap")
-        ord_m = payload.order_mode or active_chain.get("order_mode", "priority")
-        badge = payload.method_badge or active_chain.get("method_badge", "GOLD-WEEKLY-90+")
+        min_s = payload.min_samples if payload.min_samples is not None else target_chain.get("min_samples", 5)
+        max_c = payload.max_cap if payload.max_cap is not None else target_chain.get("max_cap")
+        ord_m = payload.order_mode or target_chain.get("order_mode", "priority")
+        badge = payload.method_badge or target_chain.get("method_badge", "GOLD-WEEKLY-90+")
 
         res = smart_engine.run_auto_for_target(
             profile_id=prof["id"],
@@ -1344,6 +1462,7 @@ def create_app(data_dir: Optional[Path] = None) -> FastAPI:
             custom_strike=payload.custom_strike,
             timeframe=payload.timeframe,
             reference_chains=chains_state["chains"],
+            ensemble_id=ens_id,
         )
         return {"ok": True, "profile_id": prof["id"], **res}
 
@@ -1359,20 +1478,22 @@ def create_app(data_dir: Optional[Path] = None) -> FastAPI:
     def api_weekly_schedule(payload: WeeklyScheduleRequest) -> Dict[str, Any]:
         prof, pq_path = _resolve_active_parquet(payload.profile_id)
         chains_state = storage.load_chains_state(timeframe=payload.timeframe)
-        active_chain = chains_state["active_chain"]
+        target_chain, ens_id = _resolve_target_chain_for_run(
+            chains_state, payload.chain_id, payload.steps
+        )
         fallback_builtin = next(
-            (c for c in chains_state["chains"] if c.get("locked_builtin")),
-            active_chain,
+            (c for c in chains_state["chains"] if c.get("locked_builtin") and not c.get("is_ensemble")),
+            target_chain,
         )
         default_steps = (
             fallback_builtin["steps"]
-            if (active_chain.get("is_empty") and not active_chain.get("steps"))
-            else active_chain["steps"]
+            if (target_chain.get("is_empty") and not target_chain.get("steps"))
+            else target_chain["steps"]
         )
         steps = [s.model_dump() for s in payload.steps] if payload.steps is not None else default_steps
-        min_s = payload.min_samples if payload.min_samples is not None else active_chain.get("min_samples", 5)
-        max_c = payload.max_cap if payload.max_cap is not None else active_chain.get("max_cap")
-        ord_m = payload.order_mode or active_chain.get("order_mode", "priority")
+        min_s = payload.min_samples if payload.min_samples is not None else target_chain.get("min_samples", 5)
+        max_c = payload.max_cap if payload.max_cap is not None else target_chain.get("max_cap")
+        ord_m = payload.order_mode or target_chain.get("order_mode", "priority")
 
         res = smart_engine.run_weekly_schedule(
             profile_id=prof["id"],
@@ -1389,8 +1510,10 @@ def create_app(data_dir: Optional[Path] = None) -> FastAPI:
             end_date=payload.end_date,
             scaling_mode=payload.scaling_mode,
             timeframe=payload.timeframe,
+            ensemble_id=ens_id,
+            reference_chains=chains_state["chains"],
         )
-        return {"ok": True, "profile_id": prof["id"], "chain_name": active_chain["name"], **res}
+        return {"ok": True, "profile_id": prof["id"], "chain_name": target_chain["name"], **res}
 
     @app.get("/api/weekly/schedule")
     def api_weekly_schedule_get(q: str = Query(default="{}")) -> Dict[str, Any]:
@@ -1478,6 +1601,7 @@ def create_app(data_dir: Optional[Path] = None) -> FastAPI:
     @app.get("/api/kalshi/markets")
     def api_kalshi_markets(
         profile_id: Optional[str] = Query(default=None),
+        chain_id: Optional[str] = Query(default=None),
         target_date: Optional[str] = Query(default=None),
         event_ticker: Optional[str] = Query(default=None),
         scaling_mode: str = Query(default="pct"),
@@ -1498,6 +1622,7 @@ def create_app(data_dir: Optional[Path] = None) -> FastAPI:
                 raise HTTPException(status_code=400, detail=f"Invalid kalshi markets q payload: {exc}")
 
         eff_profile_id = extra.get("profile_id") or profile_id
+        eff_chain_id = extra.get("chain_id") or chain_id
         eff_target_date = extra.get("target_date") or target_date
         eff_event_ticker = extra.get("event_ticker") or event_ticker
         eff_scaling = str(extra.get("scaling_mode") or scaling_mode or "pct")
@@ -1555,19 +1680,22 @@ def create_app(data_dir: Optional[Path] = None) -> FastAPI:
                     live_implied_spot=live_spot,
                 )["kalshi_targets"]
         else:
-            active_chain = storage.load_chains_state(timeframe=eff_timeframe)["active_chain"]
-            steps = extra.get("steps") if extra.get("steps") is not None else active_chain["steps"]
+            chains_state = storage.load_chains_state(timeframe=eff_timeframe)
+            target_chain, ens_id = _resolve_target_chain_for_run(
+                chains_state, eff_chain_id, extra.get("steps")
+            )
+            steps = extra.get("steps") if extra.get("steps") is not None else target_chain["steps"]
             min_s = (
                 int(extra["min_samples"])
                 if extra.get("min_samples") is not None
-                else int(active_chain.get("min_samples", 4 if eff_timeframe == "weekly" else 5))
+                else int(target_chain.get("min_samples", 4 if eff_timeframe == "weekly" else 5))
             )
             max_c = (
                 extra.get("max_cap")
                 if "max_cap" in extra
-                else active_chain.get("max_cap")
+                else target_chain.get("max_cap")
             )
-            ord_m = str(extra.get("order_mode") or active_chain.get("order_mode", "priority"))
+            ord_m = str(extra.get("order_mode") or target_chain.get("order_mode", "priority"))
             auto_res = smart_engine.run_auto_for_target(
                 profile_id=prof["id"],
                 parquet_path=pq_path,
@@ -1582,6 +1710,8 @@ def create_app(data_dir: Optional[Path] = None) -> FastAPI:
                 custom_base_price=eff_base_price,
                 scaling_mode=eff_scaling,
                 timeframe=eff_timeframe,
+                reference_chains=chains_state["chains"],
+                ensemble_id=ens_id,
             )
             kalshi_targets = auto_res["kalshi_targets"]
             resolved_date = auto_res["target_date"]
@@ -1602,6 +1732,8 @@ def create_app(data_dir: Optional[Path] = None) -> FastAPI:
                     scaling_mode=eff_scaling,
                     timeframe=eff_timeframe,
                     live_implied_spot=live_spot,
+                    reference_chains=chains_state["chains"],
+                    ensemble_id=ens_id,
                 )["kalshi_targets"]
 
         live_bal: Optional[float] = None

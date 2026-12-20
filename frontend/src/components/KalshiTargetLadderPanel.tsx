@@ -56,6 +56,7 @@ import { formatPrice } from './TableBadges';
 interface Props {
   kalshi: KalshiTargetsPayload | null | undefined;
   profileId?: string;
+  chainId?: string;
   timeframe?: TimeframeMode;
   onSwitchTimeframe?: (next: TimeframeMode, targetDate?: string) => void;
   sourceMode?: 'auto' | 'manual';
@@ -122,6 +123,7 @@ function formatCentsQuote(val: number | null | undefined): string {
 export const KalshiTargetLadderPanel: React.FC<Props> = ({
   kalshi,
   profileId = 'gold',
+  chainId,
   timeframe = 'daily',
   onSwitchTimeframe,
   sourceMode = 'auto',
@@ -285,6 +287,7 @@ export const KalshiTargetLadderPanel: React.FC<Props> = ({
           profile_id: profileId,
           timeframe,
           target_date: kalshi.target_date,
+          chain_id: sourceMode === 'auto' ? chainId : undefined,
           event_ticker: selectedEventTicker,
           scaling_mode: effScalingMode,
           custom_base_price: effCustomBase,
@@ -324,6 +327,7 @@ export const KalshiTargetLadderPanel: React.FC<Props> = ({
       kalshi?.target_date,
       profileId,
       timeframe,
+      chainId,
       selectedEventTicker,
       effScalingMode,
       effCustomBase,
@@ -348,8 +352,11 @@ export const KalshiTargetLadderPanel: React.FC<Props> = ({
   }, [
     expanded,
     kalshi?.target_date,
+    kalshi?.total_twins,
+    kalshi?.predicted_dir,
     profileId,
     timeframe,
+    chainId,
     selectedEventTicker,
     effScalingMode,
     effCustomBase,

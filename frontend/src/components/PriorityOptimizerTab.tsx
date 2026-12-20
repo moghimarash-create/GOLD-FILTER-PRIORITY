@@ -1,18 +1,32 @@
-import React, { useEffect, useMemo, useState } from 'react';
-import { CheckCircle2, Layers, Plus, RotateCcw, SlidersHorizontal, Sparkles, Zap } from 'lucide-react';
+import React, { useCallback, useEffect, useMemo, useState } from 'react';
+import {
+  CheckCircle2,
+  GitMerge,
+  Layers,
+  Plus,
+  RefreshCw,
+  RotateCcw,
+  SlidersHorizontal,
+  Sparkles,
+  Zap,
+} from 'lucide-react';
 import { api } from '../api';
 import {
   ChainStep,
   ColumnSchemaItem,
+  EnsembleLeaderboardItem,
+  EnsembleLeaderboardResponse,
   OptimizedChainCandidate,
   PriorityChain,
   TimeframeMode,
 } from '../types';
 import { CollapsibleBox } from './CollapsibleBox';
+import { ResultBadge, formatPrice } from './TableBadges';
 
 interface Props {
   profileId: string;
   timeframe?: TimeframeMode;
+  targetDate?: string;
   allColumns: ColumnSchemaItem[];
   activeChain: PriorityChain | null;
   chains: PriorityChain[];
@@ -27,6 +41,16 @@ interface Props {
   }) => Promise<void>;
   onNotify: (msg: string, isError?: boolean) => void;
 }
+
+type EnsembleSortKey =
+  | 'composite'
+  | 'w1'
+  | 'w2'
+  | 'w3'
+  | 'w4'
+  | 'tp1'
+  | 'pnl_1y'
+  | 'confidence';
 
 const FAMILY_BADGE_STYLES: Record<string, string> = {
   astro_power: 'bg-purple-100 text-purple-900 border-purple-300',
@@ -51,6 +75,7 @@ function stepsSignature(steps: ChainStep[] | undefined): string {
 export const PriorityOptimizerTab: React.FC<Props> = ({
   profileId,
   timeframe = 'daily',
+  targetDate,
   activeChain,
   chains,
   onSaveChain,
@@ -69,6 +94,11 @@ export const PriorityOptimizerTab: React.FC<Props> = ({
     candidates: number;
     windowLabels: string[];
   } | null>(null);
+
+  // Live 6-Ensemble 4-Horizon Leaderboard state
+  const [ensembleBoard, setEnsembleBoard] = useState<EnsembleLeaderboardResponse | null>(null);
+  const [loadingEnsembles, setLoadingEnsembles] = useState<boolean>(false);
+  const [ensembleSortBy, setEnsembleSortBy] = useState<EnsembleSortKey>('composite');
 
   useEffect(() => {
     setResults([]);
@@ -92,6 +122,55 @@ export const PriorityOptimizerTab: React.FC<Props> = ({
     if (!ch || ch.is_empty) return '';
     return stepsSignature(ch.steps);
   }, [chains, disc2Id]);
+
+  const refreshEnsembleLeaderboard = useCallback(async () => {
+    if (!profileId) return;
+    setLoadingEnsembles(true);
+    try {
+      const res = await api.getEnsembleLeaderboard({
+        profile_id: profileId,
+        timeframe,
+        target_date: targetDate,
+        include_self: false,
+      });
+      setEnsembleBoard(res);
+    } catch (err: unknown) {
+      onNotify(
+        err instanceof Error ? err.message : 'خطا در بارگذاری جدول مقایسه ۶ فرمول توافقی',
+        true
+      );
+    } finally {
+      setLoadingEnsembles(false);
+    }
+  }, [profileId, timeframe, targetDate, onNotify]);
+
+  // Auto-refresh 6-ensemble leaderboard on mount, timeframe change, targetDate change, or Discovery 1/2 updates
+  useEffect(() => {
+    refreshEnsembleLeaderboard();
+  }, [refreshEnsembleLeaderboard, disc1Sig, disc2Sig]);
+
+  const sortedEnsembles = useMemo<EnsembleLeaderboardItem[]>(() => {
+    const arr = [...(ensembleBoard?.ensembles || [])];
+    arr.sort((a, b) => {
+      let diff = 0;
+      if (ensembleSortBy === 'w1') diff = b.w1_win_rate - a.w1_win_rate;
+      else if (ensembleSortBy === 'w2') diff = b.w2_win_rate - a.w2_win_rate;
+      else if (ensembleSortBy === 'w3') diff = b.w3_win_rate - a.w3_win_rate;
+      else if (ensembleSortBy === 'w4') diff = b.w4_win_rate - a.w4_win_rate;
+      else if (ensembleSortBy === 'tp1') diff = b.tp1_hit_pct - a.tp1_hit_pct;
+      else if (ensembleSortBy === 'pnl_1y') diff = b.pnl_1y_usd - a.pnl_1y_usd;
+      else if (ensembleSortBy === 'confidence') diff = b.avg_confidence_pct - a.avg_confidence_pct;
+      else diff = b.composite_score - a.composite_score;
+      if (Math.abs(diff) > 1e-6) return diff;
+      return b.composite_score - a.composite_score || b.tp1_hit_pct - a.tp1_hit_pct;
+    });
+    return arr;
+  }, [ensembleBoard?.ensembles, ensembleSortBy]);
+
+  const handleActivateEnsemble = async (item: EnsembleLeaderboardItem) => {
+    await onSaveChain({ chain_id: item.chain_id });
+    onNotify(`فرمول توافقی «${item.name}» به عنوان فرمول اولویت فعال انتخاب شد.`);
+  };
 
   const visibleResults = useMemo(() => {
     if (!diversifyFamilies) return results;
@@ -161,6 +240,23 @@ export const PriorityOptimizerTab: React.FC<Props> = ({
   const hdrW3 = isWeekly ? 'برد ۱ سال (۵۲ هفته)' : 'برد ۶ ماه (~۱۳۰ روز)';
   const hdrW4 = isWeekly ? 'برد ۲ سال (۱۰۴ هفته)' : 'برد ۱ سال (~۲۶۰ روز)';
 
+  const ensembleSummaryPills = useMemo(() => {
+    if (!sortedEnsembles.length) {
+      return <span className="text-slate-500">در حال محاسبه کارنامه ۶ فرمول توافقی...</span>;
+    }
+    const top1 = sortedEnsembles[0];
+    return (
+      <>
+        <span className="rounded bg-indigo-100 border border-indigo-300 text-indigo-950 px-2 py-0.5 font-mono font-extrabold ltr-num">
+          #1 {top1.method_badge}: Score {top1.composite_score.toFixed(1)} · TP1 {top1.tp1_hit_pct.toFixed(1)}%
+        </span>
+        <span className="rounded bg-emerald-50 border border-emerald-300 text-emerald-900 px-2 py-0.5 font-mono font-bold ltr-num">
+          6 فرمول · 0 حذف · {ensembleBoard?.query_ms ?? 0} ms
+        </span>
+      </>
+    );
+  }, [sortedEnsembles, ensembleBoard?.query_ms]);
+
   const paramsSummaryPills = (
     <>
       <span className="rounded bg-slate-900 text-amber-300 px-2 py-0.5 font-mono font-bold">
@@ -190,6 +286,216 @@ export const PriorityOptimizerTab: React.FC<Props> = ({
 
   return (
     <div className="flex flex-col gap-3">
+      {/* Box 0 (Top of Tab 4): Collapsible Live 4-Horizon Comparison of All 6 Virtual Ensemble Formulas */}
+      <CollapsibleBox
+        storageKey="tab4_ensemble_leaderboard"
+        defaultExpanded={true}
+        title="🤝 مقایسه زنده کارنامه ۴ بازه برای ۶ فرمول توافقی چندپایه (Union vs Aligned)"
+        icon={<GitMerge className="h-4 w-4 text-indigo-700" />}
+        summaryPills={ensembleSummaryPills}
+        headerRight={
+          <button
+            type="button"
+            onClick={refreshEnsembleLeaderboard}
+            disabled={loadingEnsembles}
+            className="h-7 px-2.5 rounded-md border border-indigo-200 bg-indigo-50 hover:bg-indigo-100 text-[11px] font-bold text-indigo-950 flex items-center gap-1 disabled:opacity-50"
+          >
+            <RefreshCw className={`h-3 w-3 ${loadingEnsembles ? 'animate-spin' : ''}`} />
+            <span>بروزرسانی زنده</span>
+          </button>
+        }
+        bodyClassName="p-3.5 border-t border-slate-200/80 space-y-2.5"
+      >
+        <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
+          <div className="flex flex-wrap items-center gap-2 text-slate-600">
+            <span>
+              ارزیابی ۱۰۰٪ Walk-Forward (<b className="font-mono">{isWeekly ? 'Week_End < Target' : 'Date < Target'}</b>) بدون نشت داده و با{' '}
+              <b>پوشش ۱۰۰٪ (0 حذف)</b> روی ۶ فرمول توافقی قفل‌شده
+              {ensembleBoard && (
+                <>
+                  {' '}
+                  (تغییرات <b className="text-indigo-800">کشف ۱</b> و <b className="text-violet-800">کشف ۲</b> به‌طور خودکار در{' '}
+                  <span className="font-mono font-bold">ens_ref3_*</span> اعمال می‌شوند).
+                </>
+              )}
+            </span>
+          </div>
+
+          <div className="flex flex-wrap items-center gap-2">
+            <div className="inline-flex items-center gap-1.5 rounded-md border border-slate-300 bg-slate-50 px-2.5 h-7 text-[11px]">
+              <span className="text-slate-600 font-semibold">مرتب‌سازی ۶ فرمول توافقی:</span>
+              <select
+                id="ensemble-leaderboard-sort"
+                data-testid="ensemble-leaderboard-sort"
+                value={ensembleSortBy}
+                onChange={(e) => setEnsembleSortBy(e.target.value as EnsembleSortKey)}
+                className="bg-transparent font-bold text-slate-900 focus:outline-none cursor-pointer"
+              >
+                <option value="composite">امتیاز ترکیبی ضد-Overfit (Composite ★)</option>
+                <option value="w1">{hdrW1}</option>
+                <option value="w2">{hdrW2}</option>
+                <option value="w3">{hdrW3}</option>
+                <option value="w4">{hdrW4}</option>
+                <option value="tp1">اصابت تارگت امن TP1 (%)</option>
+                <option value="pnl_1y">برآیند دلاری ۱ سال ($)</option>
+                <option value="confidence">خلوص همزادها (Confidence %)</option>
+              </select>
+            </div>
+          </div>
+        </div>
+
+        <div className="rounded-lg border border-slate-200 overflow-x-auto" data-testid="ensemble-leaderboard-table">
+          <table className="w-full text-xs text-right" dir="rtl">
+            <thead className="bg-slate-100 border-b border-slate-200 text-slate-700 font-extrabold text-[11px]">
+              <tr>
+                <th className="px-2.5 py-2 w-10">#</th>
+                <th className="px-2.5 py-2">نام فرمول توافقی و مد استخر (Union / Aligned)</th>
+                <th className="px-2 py-2 text-center whitespace-nowrap">{hdrW1}</th>
+                <th className="px-2 py-2 text-center whitespace-nowrap">{hdrW2}</th>
+                <th className="px-2 py-2 text-center whitespace-nowrap">{hdrW3}</th>
+                <th className="px-2 py-2 text-center whitespace-nowrap">{hdrW4}</th>
+                <th className="px-2 py-2 text-center whitespace-nowrap">اصابت TP1 / TP2 (%)</th>
+                <th className="px-2 py-2 text-center whitespace-nowrap">خلوص / برآیند ۱سال ($)</th>
+                <th className="px-2.5 py-2 text-center whitespace-nowrap">
+                  سیگنال تاریخ هدف ({ensembleBoard?.target_date || targetDate || '—'})
+                </th>
+                <th className="px-2.5 py-2 text-center whitespace-nowrap">عملیات</th>
+              </tr>
+            </thead>
+            <tbody className="divide-y divide-slate-100">
+              {sortedEnsembles.map((item, idx) => {
+                const displayRank = idx + 1;
+                const isSelected = activeChain?.id === item.chain_id;
+                const tp = item.target_preview;
+                return (
+                  <tr
+                    key={item.chain_id}
+                    data-testid={`ensemble-lb-row-${item.chain_id}`}
+                    className={
+                      isSelected
+                        ? 'bg-indigo-50/75 hover:bg-indigo-50'
+                        : 'bg-white hover:bg-sky-50/40'
+                    }
+                  >
+                    <td className="px-2.5 py-2.5 font-mono font-extrabold text-slate-600">
+                      #{displayRank}
+                    </td>
+
+                    <td className="px-2.5 py-2.5 space-y-1">
+                      <div className="flex flex-wrap items-center gap-1.5">
+                        <span
+                          className={`rounded border px-1.5 py-0.2 font-mono text-[10px] font-extrabold ${
+                            item.pool_mode === 'aligned'
+                              ? 'bg-teal-100 border-teal-300 text-teal-950'
+                              : 'bg-sky-100 border-sky-300 text-sky-950'
+                          }`}
+                        >
+                          {item.pool_mode === 'aligned' ? 'ALIGNED' : 'UNION'}
+                        </span>
+                        <span className="rounded bg-slate-900 text-amber-300 px-1.5 py-0.2 font-mono text-[10px] font-bold ltr-num">
+                          Score {item.composite_score.toFixed(1)}
+                        </span>
+                        <span className="text-[10px] text-slate-500 font-semibold">
+                          اعضا: {item.member_labels.join(' + ')}
+                        </span>
+                        {item.empty_discovery_slots.length > 0 && (
+                          <span className="rounded bg-amber-50 border border-amber-200 text-amber-900 px-1.5 py-0.2 text-[10px] font-semibold">
+                            خالی: {item.empty_discovery_slots.join('، ')}
+                          </span>
+                        )}
+                        {isSelected && (
+                          <span
+                            data-testid={`ensemble-active-pill-${item.chain_id}`}
+                            className="inline-flex items-center gap-0.5 rounded bg-indigo-700 text-white px-1.5 py-0.2 text-[10px] font-extrabold"
+                          >
+                            <CheckCircle2 className="h-3 w-3" />
+                            <span>✓ فرمول فعال</span>
+                          </span>
+                        )}
+                      </div>
+                      <div className="font-bold text-slate-900 text-xs">{item.name}</div>
+                    </td>
+
+                    <td className="px-2 py-2.5 text-center font-mono font-extrabold text-emerald-700 whitespace-nowrap ltr-num">
+                      {item.w1_win_rate.toFixed(1)}% ({item.w1_wins}/{item.w1_days})
+                    </td>
+
+                    <td className="px-2 py-2.5 text-center font-mono font-extrabold text-teal-800 whitespace-nowrap ltr-num">
+                      {item.w2_win_rate.toFixed(1)}% ({item.w2_wins}/{item.w2_days})
+                    </td>
+
+                    <td className="px-2 py-2.5 text-center font-mono font-bold text-sky-800 whitespace-nowrap ltr-num">
+                      {item.w3_win_rate.toFixed(1)}% ({item.w3_wins}/{item.w3_days})
+                    </td>
+
+                    <td className="px-2 py-2.5 text-center font-mono font-bold text-indigo-900 whitespace-nowrap ltr-num">
+                      {item.w4_win_rate.toFixed(1)}% ({item.w4_wins}/{item.w4_days})
+                    </td>
+
+                    <td className="px-2 py-2.5 text-center font-mono whitespace-nowrap ltr-num">
+                      <div className="font-extrabold text-amber-950">
+                        TP1: {item.tp1_hit_pct.toFixed(1)}%
+                      </div>
+                      <div className="text-[10px] text-slate-500">
+                        TP2: {item.tp2_hit_pct.toFixed(1)}%
+                      </div>
+                    </td>
+
+                    <td className="px-2 py-2.5 text-center font-mono whitespace-nowrap ltr-num">
+                      <div className="font-extrabold text-slate-900">
+                        Conf: {item.avg_confidence_pct.toFixed(1)}% · N≈{item.avg_unique_twins.toFixed(0)}
+                      </div>
+                      <div
+                        className={`text-[10px] font-bold ${
+                          item.pnl_1y_usd >= 0 ? 'text-emerald-700' : 'text-rose-600'
+                        }`}
+                      >
+                        1Y: {item.pnl_1y_usd >= 0 ? '+' : ''}${item.pnl_1y_usd.toFixed(1)}
+                      </div>
+                    </td>
+
+                    <td className="px-2.5 py-2.5 text-center whitespace-nowrap">
+                      <div className="inline-flex flex-col items-center gap-0.5">
+                        <div className="inline-flex items-center gap-1">
+                          <ResultBadge dir={tp.predicted_dir} />
+                          <span className="rounded bg-slate-100 border border-slate-300 px-1.5 py-0.2 font-mono text-[10px] font-bold text-slate-800">
+                            {tp.vote_badge}
+                          </span>
+                          <span dir="ltr" className="font-mono text-[10px] font-bold text-slate-600">
+                            N={tp.unique_twins}
+                          </span>
+                        </div>
+                        {tp.tp2_price !== null && (
+                          <span dir="ltr" className="font-mono text-[10px] text-amber-900 font-bold">
+                            TP2: ${formatPrice(tp.tp2_price)}
+                          </span>
+                        )}
+                      </div>
+                    </td>
+
+                    <td className="px-2.5 py-2.5 text-center whitespace-nowrap">
+                      <button
+                        type="button"
+                        data-testid={`activate-ensemble-btn-${item.chain_id}`}
+                        onClick={() => handleActivateEnsemble(item)}
+                        className={`px-2.5 py-1 rounded text-[10px] font-extrabold inline-flex items-center gap-1 transition shadow-2xs ${
+                          isSelected
+                            ? 'bg-emerald-600 text-white'
+                            : 'bg-indigo-700 hover:bg-indigo-800 text-white'
+                        }`}
+                      >
+                        <Zap className="h-3 w-3" />
+                        <span>{isSelected ? '✓ فرمول فعال' : '⚡ انتخاب به عنوان فرمول فعال'}</span>
+                      </button>
+                    </td>
+                  </tr>
+                );
+              })}
+            </tbody>
+          </table>
+        </div>
+      </CollapsibleBox>
+
       {/* Box 1: Collapsible Optimizer Parameters & Settings */}
       <CollapsibleBox
         storageKey="tab4_optimizer_params"

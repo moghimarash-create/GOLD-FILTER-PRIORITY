@@ -6,6 +6,7 @@ import {
   ColumnSchemaItem,
   DatasetAudit,
   DatasetProfile,
+  EnsembleLeaderboardResponse,
   FormulaConsensusPayload,
   KalshiConfigSaveResponse,
   KalshiExecutionMode,
@@ -199,6 +200,20 @@ export const api = {
     return requestJson(`/api/priority-chains/consensus?${params.toString()}`);
   },
 
+  getEnsembleLeaderboard(payload: {
+    profile_id?: string;
+    timeframe?: TimeframeMode;
+    target_date?: string;
+    include_self?: boolean;
+  }): Promise<EnsembleLeaderboardResponse> {
+    const params = new URLSearchParams();
+    params.set('timeframe', payload.timeframe || 'daily');
+    if (payload.profile_id) params.set('profile_id', payload.profile_id);
+    if (payload.target_date) params.set('target_date', payload.target_date);
+    if (payload.include_self !== undefined) params.set('include_self', String(payload.include_self));
+    return requestJson(`/api/ensemble-leaderboard?${params.toString()}`);
+  },
+
   getAutoFilterFacet(payload: {
     profile_id: string;
     timeframe?: TimeframeMode;
@@ -237,6 +252,7 @@ export const api = {
 
   runAutoNarrowing(payload: {
     profile_id: string;
+    chain_id?: string;
     timeframe?: TimeframeMode;
     target_date?: string;
     include_today: boolean;
@@ -256,6 +272,7 @@ export const api = {
 
   getWeeklySchedule(payload: {
     profile_id: string;
+    chain_id?: string;
     timeframe?: TimeframeMode;
     window: string;
     min_samples?: number;
@@ -285,6 +302,7 @@ export const api = {
 
   async downloadXlsx(payload: {
     profile_id: string;
+    chain_id?: string;
     timeframe?: TimeframeMode;
     filters: ManualFilterInput[];
     target_date?: string;
@@ -351,6 +369,7 @@ export const api = {
 
   getKalshiMarkets(payload: {
     profile_id?: string;
+    chain_id?: string;
     timeframe?: TimeframeMode;
     target_date?: string;
     event_ticker?: string | null;

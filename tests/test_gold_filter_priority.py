@@ -2223,5 +2223,372 @@ def test_app_password_login_30d_httponly_cookie_rotation_restart_and_logout(
         assert "gfp-login-form" in c.get("/").text
 
 
+def test_virtual_ensemble_chains_symmetric_presence_lock_and_zero_storage_mutation(
+    tmp_path: Path,
+) -> None:
+    """
+    Verify all 6 daily and 6 weekly virtual ensemble chains are present with exact names,
+    locked_builtin=True, is_ensemble=True, cannot be overwritten or deleted via POST/PUT/DELETE,
+    can be activated cleanly, and never mutate or pollute stored formulas in priority_chains.json.
+    """
+    import json
+
+    data_dir = tmp_path / "ensemble_lock_data"
+    app = create_app(data_dir=data_dir)
+    expected_daily = {
+        "ens_base3_union": ("🔒 توافق ۳ پایه (۱+۲+۳) · استخر یکتای کل (Union)", "base3", "union"),
+        "ens_base3_aligned": ("🔒 توافق ۳ پایه (۱+۲+۳) · استخر هم‌جهت اکثریت (Aligned)", "base3", "aligned"),
+        "ens_ref3_union": ("🔒 توافق مرجع (پایه ۱ + کشف ۱ و ۲) · استخر یکتای کل (Union)", "ref3", "union"),
+        "ens_ref3_aligned": ("🔒 توافق مرجع (پایه ۱ + کشف ۱ و ۲) · استخر هم‌جهت اکثریت (Aligned)", "ref3", "aligned"),
+        "ens_base5_union": ("🔒 اَبَرتوافق ۵ پایه (۱ تا ۵) · استخر یکتای کل (Union)", "base5", "union"),
+        "ens_base5_aligned": ("🔒 اَبَرتوافق ۵ پایه (۱ تا ۵) · استخر هم‌جهت اکثریت (Aligned)", "base5", "aligned"),
+    }
+    expected_weekly = {
+        f"weekly_{k}": v for k, v in expected_daily.items()
+    }
+
+    with TestClient(app) as c:
+        for tf, expected_map in [("daily", expected_daily), ("weekly", expected_weekly)]:
+            res = c.get("/api/priority-chains", params={"timeframe": tf})
+            assert res.status_code == 200
+            chains_by_id = {ch["id"]: ch for ch in res.json()["chains"]}
+            for ens_id, (exp_name, exp_group, exp_mode) in expected_map.items():
+                assert ens_id in chains_by_id
+                ch = chains_by_id[ens_id]
+                assert ch["name"] == exp_name
+                assert ch["locked_builtin"] is True
+                assert ch["is_ensemble"] is True
+                assert ch["ensemble_group"] == exp_group
+                assert ch["pool_mode"] == exp_mode
+                assert ch["timeframe"] == tf
+
+                # Activating an ensemble is allowed (both via chain_id and active_chain_id)
+                r_act = c.post(
+                    "/api/priority-chains",
+                    json={"timeframe": tf, "chain_id": ens_id},
+                )
+                assert r_act.status_code == 200
+                assert r_act.json()["active_chain_id"] == ens_id
+
+                # Overwriting via POST, PUT (/api/priority-chains, /api/chains, /{id}) must be rejected (400)
+                tamper_payload = {
+                    "timeframe": tf,
+                    "chain_id": ens_id,
+                    "name": "Tampered Ensemble",
+                    "steps": [{"col_key": "BCD_Phase", "mode": "exact", "tolerance": 0.0, "enabled": True}],
+                }
+                assert c.post("/api/priority-chains", json=tamper_payload).status_code == 400
+                assert c.put("/api/priority-chains", json=tamper_payload).status_code == 400
+                assert c.put("/api/chains", json=tamper_payload).status_code == 400
+                assert c.put(f"/api/priority-chains/{ens_id}", json=tamper_payload).status_code == 400
+                assert c.put(f"/api/chains/{ens_id}", json=tamper_payload).status_code == 400
+
+                # Deleting via POST delete_chain_id or DELETE endpoints must be rejected (400)
+                assert (
+                    c.post(
+                        "/api/priority-chains",
+                        json={"timeframe": tf, "delete_chain_id": ens_id},
+                    ).status_code
+                    == 400
+                )
+                assert (
+                    c.delete(f"/api/priority-chains/{ens_id}", params={"timeframe": tf}).status_code
+                    == 400
+                )
+                assert (
+                    c.delete(f"/api/chains/{ens_id}", params={"timeframe": tf}).status_code
+                    == 400
+                )
+
+        # Verify priority_chains.json on disk never stores virtual ensemble definitions as custom chains
+        raw_disk = json.loads((data_dir / "priority_chains.json").read_text(encoding="utf-8"))
+        persisted_daily_ids = {ch["id"] for ch in raw_disk.get("chains", [])}
+        persisted_weekly_ids = {ch["id"] for ch in raw_disk.get("weekly_chains", [])}
+        assert persisted_daily_ids.isdisjoint(set(expected_daily.keys()))
+        assert persisted_weekly_ids.isdisjoint(set(expected_weekly.keys()))
 
 
+def test_ensemble_union_vs_aligned_bitmask_dedup_leak_free_and_zero_dropped(
+    client: TestClient,
+) -> None:
+    """
+    Verify Union vs Aligned bitmask pool construction in DAILY and WEEKLY:
+    - Exact pool equality on unanimous votes (3/3 or 5/5)
+    - Aligned proper subset / minority exclusion on split majority votes (2/3, 3/5, or 4/5)
+    - Zero duplicate twin dates, valid overlap_count (1..5), strict Walk-Forward (twin_date < target_date)
+    - Unbiased Kalshi strike denominator (above + below == N), 4-sheet XLSX export, and 0 dropped days/weeks.
+    """
+    for tf, u_id, a_id, sample_window in [
+        ("daily", "ens_base5_union", "ens_base5_aligned", "3m"),
+        ("weekly", "weekly_ens_base5_union", "weekly_ens_base5_aligned", "1y"),
+    ]:
+        # 1. Verify /api/weekly/schedule achieves 100% coverage (0 dropped) with ensemble active
+        sched = client.post(
+            "/api/weekly/schedule",
+            json={
+                "timeframe": tf,
+                "chain_id": a_id,
+                "window": sample_window,
+                "include_pending_52": True,
+            },
+        )
+        assert sched.status_code == 200
+        assert b"NaN" not in sched.content and b"Infinity" not in sched.content
+        sj = sched.json()
+        assert sj["summary"]["dropped_days"] == 0
+        assert sj["summary"]["coverage_pct"] == 100.0
+
+        # Flatten dates from schedule weeks to test both a unanimous date and a split-majority date
+        all_sched_dates = [
+            d["date"]
+            for wk in sj["weeks"]
+            for d in wk.get("days", [])
+        ]
+        assert len(all_sched_dates) >= 20
+        found_unanimous = False
+        found_split = False
+
+        for dt in all_sched_dates[:45]:
+            ru = client.post(
+                "/api/auto/run",
+                json={"timeframe": tf, "target_date": dt, "chain_id": u_id},
+            )
+            ra = client.post(
+                "/api/auto/run",
+                json={"timeframe": tf, "target_date": dt, "chain_id": a_id},
+            )
+            assert ru.status_code == 200 and ra.status_code == 200
+            ju = ru.json()
+            ja = ra.json()
+
+            assert ju["is_ensemble"] is True and ja["is_ensemble"] is True
+            assert ju["predicted_dir"] in ("UP", "DOWN")
+            assert ju["predicted_dir"] == ja["predicted_dir"]
+
+            u_dates = [r["date"] for r in ju["final_rows"]]
+            a_dates = [r["date"] for r in ja["final_rows"]]
+            # Strictly unique dates & strict Walk-Forward (twin_date < target_date)
+            assert len(u_dates) == len(set(u_dates)) == ju["final_count"]
+            assert len(a_dates) == len(set(a_dates)) == ja["final_count"]
+            assert all(d < dt for d in u_dates)
+            assert all(d < dt for d in a_dates)
+
+            # Overlap metadata checks
+            for r in ju["final_rows"]:
+                assert 1 <= r["overlap_count"] <= ju["ensemble"]["total_members"]
+                assert len(r["matched_members"]) == r["overlap_count"]
+            assert (
+                ju["ensemble"]["deduplicated_overlap_removed"]
+                == ju["ensemble"]["raw_twins_sum"] - ju["ensemble"]["unique_twins_count"]
+            )
+
+            # Kalshi targets unbiased total denominator check
+            kt = ja["kalshi_targets"]
+            assert kt["strict_walk_forward"] is True
+            assert kt["max_twin_date"] < dt
+            assert kt["total_twins"] == ja["final_count"]
+            assert kt["up_twins"] + kt["down_twins"] == kt["total_twins"]
+            for srow in kt["strike_ladder"]:
+                assert srow["above_count"] + srow["below_count"] == kt["total_twins"]
+                assert abs(srow["prob_above"] + srow["prob_below"] - 100.0) < 1e-4
+
+            if ju["ensemble"]["is_unanimous"]:
+                found_unanimous = True
+                assert set(u_dates) == set(a_dates)
+                assert ju["final_count"] == ja["final_count"]
+                assert ju["kalshi_targets"]["tp2"]["price"] == ja["kalshi_targets"]["tp2"]["price"]
+            else:
+                # Split vote (3/5 or 4/5): Aligned pool must be a subset of Union pool and exclude minority members
+                assert set(a_dates).issubset(set(u_dates))
+                minority_members = [
+                    m for m in ja["ensemble"]["members"] if not m["is_aligned"]
+                ]
+                assert len(minority_members) >= 1
+                assert all(m["pool_status"] == "EXCLUDED_MINORITY" for m in minority_members)
+                if ja["final_count"] < ju["final_count"]:
+                    found_split = True
+
+            if found_unanimous and found_split:
+                break
+
+        assert found_unanimous, f"Expected at least one unanimous 5/5 date in {tf}"
+        assert found_split, f"Expected at least one split-majority date where aligned < union in {tf}"
+
+    # Verify /api/kalshi/markets and 4-sheet XLSX export use the exact ensemble deduplicated pool
+    sample_dt = "2026-12-16"
+    r_auto = client.post(
+        "/api/auto/run",
+        json={"timeframe": "daily", "target_date": sample_dt, "chain_id": "ens_base3_aligned"},
+    ).json()
+    r_km = client.get(
+        "/api/kalshi/markets",
+        params={"timeframe": "daily", "target_date": sample_dt, "chain_id": "ens_base3_aligned"},
+    )
+    assert r_km.status_code == 200
+    assert r_km.json()["total_twins"] == r_auto["final_count"]
+
+    r_xlsx = client.post(
+        "/api/export/xlsx",
+        json={
+            "timeframe": "daily",
+            "target_date": sample_dt,
+            "chain_id": "ens_base3_aligned",
+            "filters": [],
+            "walk_forward": True,
+        },
+    )
+    assert r_xlsx.status_code == 200
+    wb = openpyxl.load_workbook(io.BytesIO(r_xlsx.content))
+    assert "Kalshi_Targets_Strikes" in wb.sheetnames
+    ws_rows = wb["Filtered_Rows_94Cols"]
+    # Header row + exact deduplicated ensemble twin count
+    assert ws_rows.max_row - 1 == r_auto["final_count"]
+
+
+def test_ref3_ensemble_dynamic_reactivity_with_discovery_slots(tmp_path: Path) -> None:
+    """
+    Verify ens_ref3_union / ens_ref3_aligned (and weekly counterparts) dynamically track
+    live Discovery 1 and Discovery 2 slots without touching stored base chains.
+    """
+    app = create_app(data_dir=tmp_path / "ref3_dynamic")
+    with TestClient(app) as c:
+        target_dt = "2026-12-16"
+
+        # Initially both discovery slots are empty -> ref3 executes Base 1 only (1 active member)
+        r0 = c.post(
+            "/api/auto/run",
+            json={"timeframe": "daily", "target_date": target_dt, "chain_id": "ens_ref3_union"},
+        ).json()
+        assert r0["ensemble"]["total_members"] == 1
+        assert set(r0["ensemble"]["empty_discovery_slots"]) == {"کشف ۱", "کشف ۲"}
+
+        # Populate daily_discovery_1 and daily_discovery_2 with two distinct valid predictor chains
+        r_p1 = c.post(
+            "/api/priority-chains",
+            json={
+                "timeframe": "daily",
+                "chain_id": "daily_discovery_1",
+                "min_samples": 6,
+                "steps": [
+                    {"col_key": "BCD_Phase", "mode": "exact", "tolerance": 0.0, "enabled": True},
+                    {"col_key": "Spread_Regime", "mode": "exact", "tolerance": 0.0, "enabled": True},
+                ],
+            },
+        )
+        assert r_p1.status_code == 200
+        r_p2 = c.post(
+            "/api/priority-chains",
+            json={
+                "timeframe": "daily",
+                "chain_id": "daily_discovery_2",
+                "min_samples": 6,
+                "steps": [
+                    {"col_key": "Astro_Power_Tier", "mode": "exact", "tolerance": 0.0, "enabled": True},
+                    {"col_key": "Dom_Elem_1", "mode": "exact", "tolerance": 0.0, "enabled": True},
+                    {"col_key": "Fast_Outer_Sync", "mode": "exact", "tolerance": 0.0, "enabled": True},
+                ],
+            },
+        )
+        assert r_p2.status_code == 200
+
+        r3 = c.post(
+            "/api/auto/run",
+            json={"timeframe": "daily", "target_date": target_dt, "chain_id": "ens_ref3_union"},
+        ).json()
+        assert r3["ensemble"]["total_members"] == 3
+        assert r3["ensemble"]["empty_discovery_slots"] == []
+
+        # Must match /api/priority-chains/consensus vote count & direction 100%
+        r_cons = c.get(
+            "/api/priority-chains/consensus",
+            params={"timeframe": "daily", "target_date": target_dt},
+        ).json()
+        assert r3["ensemble"]["total_members"] == r_cons["total_evaluated"] == 3
+        assert r3["predicted_dir"] == r_cons["consensus_dir"]
+        assert r3["ensemble"]["agree_count"] == r_cons["agree_count"]
+
+        # Clear daily_discovery_1 -> ref3 immediately updates to 2 active members (Base 1 + Discovery 2)
+        c.post(
+            "/api/priority-chains",
+            json={"timeframe": "daily", "delete_chain_id": "daily_discovery_1"},
+        )
+        r2 = c.post(
+            "/api/auto/run",
+            json={"timeframe": "daily", "target_date": target_dt, "chain_id": "ens_ref3_aligned"},
+        ).json()
+        assert r2["ensemble"]["total_members"] == 2
+        assert r2["ensemble"]["empty_discovery_slots"] == ["کشف ۱"]
+
+
+def test_ensemble_leaderboard_endpoint_4_windows_speed_and_app_password_auth(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """
+    Verify GET /api/ensemble-leaderboard returns all 6 ensembles across 4 exact windows
+    in both DAILY and WEEKLY with 0 dropped days/weeks, zero NaN/Inf, < 50ms warm latency,
+    and enforces HTTP 401 when APP_PASSWORD is enabled.
+    """
+    import uuid
+
+    app = create_app(data_dir=tmp_path / "leaderboard_data")
+    with TestClient(app) as c:
+        # 1. Daily leaderboard check (cold + warm timing)
+        r_d_cold = c.get("/api/ensemble-leaderboard", params={"timeframe": "daily"})
+        assert r_d_cold.status_code == 200
+        r_d = c.get("/api/ensemble-leaderboard", params={"timeframe": "daily"})
+        assert r_d.status_code == 200
+        assert b"NaN" not in r_d.content and b"Infinity" not in r_d.content
+        jd = r_d.json()
+        assert jd["ok"] is True
+        assert jd["count"] == 6
+        assert len(jd["ensembles"]) == 6
+        assert jd["query_ms"] < 50.0
+        assert [item["rank"] for item in jd["ensembles"]] == [1, 2, 3, 4, 5, 6]
+        for item in jd["ensembles"]:
+            assert item["dropped"] == 0
+            assert item["coverage_pct"] == 100.0
+            assert set(item["windows"].keys()) == {"1m", "3m", "6m", "1y"}
+            for w in item["windows"].values():
+                assert w["dropped"] == 0
+                assert w["wins"] + w["losses"] == w["days"]
+            assert 0.0 <= item["tp1_hit_pct"] <= 100.0
+            assert 0.0 <= item["tp2_hit_pct"] <= 100.0
+            assert 0.0 <= item["avg_confidence_pct"] <= 100.0
+            assert item["avg_unique_twins"] > 0
+            assert item["target_preview"]["predicted_dir"] in ("UP", "DOWN")
+
+        # 2. Weekly leaderboard check (13W, 26W, 52W, 104W exact settled weeks)
+        c.get("/api/ensemble-leaderboard", params={"timeframe": "weekly"})
+        r_w = c.get("/api/ensemble-leaderboard", params={"timeframe": "weekly"})
+        assert r_w.status_code == 200
+        assert b"NaN" not in r_w.content and b"Infinity" not in r_w.content
+        jw = r_w.json()
+        assert jw["ok"] is True
+        assert jw["count"] == 6
+        assert len(jw["ensembles"]) == 6
+        assert jw["query_ms"] < 50.0
+        for item in jw["ensembles"]:
+            assert item["dropped"] == 0
+            assert item["windows"]["3m"]["days"] == 13
+            assert item["windows"]["6m"]["days"] == 26
+            assert item["windows"]["1y"]["days"] == 52
+            assert item["windows"]["2y"]["days"] == 104
+            for w in item["windows"].values():
+                assert w["dropped"] == 0
+                assert w["wins"] + w["losses"] == w["days"]
+
+        # 3. APP_PASSWORD middleware protection check (401 without credentials, 200 with Bearer)
+        secret = f"ens-pw-{uuid.uuid4().hex}"
+        monkeypatch.setenv("APP_PASSWORD", secret)
+        r_unauth = c.get("/api/ensemble-leaderboard", params={"timeframe": "daily"})
+        assert r_unauth.status_code == 401
+        assert secret not in r_unauth.text
+
+        r_bearer = c.get(
+            "/api/ensemble-leaderboard",
+            params={"timeframe": "daily"},
+            headers={"Authorization": f"Bearer {secret}"},
+        )
+        assert r_bearer.status_code == 200
+        assert r_bearer.json()["count"] == 6
+        assert secret not in r_bearer.text

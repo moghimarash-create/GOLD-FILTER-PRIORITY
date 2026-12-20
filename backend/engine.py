@@ -1362,6 +1362,7 @@ class DuckDBEngine:
         daily_only: bool = True,
         kalshi_targets: Optional[Dict[str, Any]] = None,
         weekly_only: bool = False,
+        override_row_orders: Optional[List[int]] = None,
     ) -> bytes:
         wb_res = self.query_workbench(
             profile_id=profile["id"],
@@ -1386,33 +1387,48 @@ class DuckDBEngine:
 
         # Fetch ALL matching rows (not capped to 1 page) for Sheet 2
         tbl = self.ensure_loaded(profile["id"], parquet_path)
-        clauses = ["1=1"]
-        params: List[Any] = []
-        if weekly_only:
-            clauses.append("is_weekly")
-        elif daily_only:
-            clauses.append("is_daily")
-        if walk_forward and wb_res["target_audit"]["target_date"]:
-            td = wb_res["target_audit"]["target_date"]
-            clauses.append("(norm_date < ? OR actual_dir_norm = 'PENDING' OR norm_date = ?)")
-            params.extend([td, td])
-        for st in filters:
-            sql_p, prms, _ = self.compile_single_filter(st)
-            if sql_p:
-                clauses.append(sql_p)
-                params.extend(prms)
-
         str_cols_sql = ", ".join(c.str_col for c in COLUMNS_94)
-        with self._lock:
-            all_matched_rows = self._conn.execute(
-                f"""
-                SELECT {str_cols_sql}
-                FROM {tbl}
-                WHERE {' AND '.join(clauses)}
-                ORDER BY norm_date DESC, row_order DESC
-                """,
-                params,
-            ).fetchall()
+        if override_row_orders is not None:
+            if len(override_row_orders) == 0:
+                all_matched_rows = []
+            else:
+                safe_orders = ", ".join(str(int(ro)) for ro in override_row_orders)
+                with self._lock:
+                    all_matched_rows = self._conn.execute(
+                        f"""
+                        SELECT {str_cols_sql}
+                        FROM {tbl}
+                        WHERE row_order IN ({safe_orders})
+                        ORDER BY norm_date DESC, row_order DESC
+                        """
+                    ).fetchall()
+        else:
+            clauses = ["1=1"]
+            params: List[Any] = []
+            if weekly_only:
+                clauses.append("is_weekly")
+            elif daily_only:
+                clauses.append("is_daily")
+            if walk_forward and wb_res["target_audit"]["target_date"]:
+                td = wb_res["target_audit"]["target_date"]
+                clauses.append("(norm_date < ? OR actual_dir_norm = 'PENDING' OR norm_date = ?)")
+                params.extend([td, td])
+            for st in filters:
+                sql_p, prms, _ = self.compile_single_filter(st)
+                if sql_p:
+                    clauses.append(sql_p)
+                    params.extend(prms)
+
+            with self._lock:
+                all_matched_rows = self._conn.execute(
+                    f"""
+                    SELECT {str_cols_sql}
+                    FROM {tbl}
+                    WHERE {' AND '.join(clauses)}
+                    ORDER BY norm_date DESC, row_order DESC
+                    """,
+                    params,
+                ).fetchall()
 
         wb = openpyxl.Workbook()
         header_fill = PatternFill(start_color="1E293B", end_color="1E293B", fill_type="solid")

@@ -2,8 +2,11 @@ import React, { useMemo, useState } from 'react';
 import {
   ArrowLeft,
   ArrowRight,
+  ArrowUpLeft,
   BarChart3,
+  CheckCircle2,
   CopyCheck,
+  GitMerge,
   Layers,
   Lock,
   Plus,
@@ -12,9 +15,11 @@ import {
   Sparkles,
   Trash2,
   X,
+  XCircle,
   Zap,
 } from 'lucide-react';
 import {
+  AutoRunResponse,
   ChainStep,
   ColumnDefaultTolerance,
   ColumnSchemaItem,
@@ -25,6 +30,7 @@ import {
 } from '../types';
 import { CollapsibleBox } from './CollapsibleBox';
 import { FormulaConsensusBadge } from './FormulaConsensusBadge';
+import { ResultBadge } from './TableBadges';
 
 interface Props {
   timeframe?: TimeframeMode;
@@ -32,6 +38,7 @@ interface Props {
   columnDefaults?: Record<string, ColumnDefaultTolerance>;
   chains: PriorityChain[];
   activeChain: PriorityChain | null;
+  liveAuto?: AutoRunResponse | null;
   workingSteps: ChainStep[];
   workingOrderMode: 'priority' | 'largest_freq';
   isLockedDraftModified?: boolean;
@@ -63,12 +70,19 @@ interface Props {
   onNotify: (msg: string, isError?: boolean) => void;
 }
 
+function formatChainOptionLabel(ch: PriorityChain): string {
+  if (ch.name.startsWith('🔒')) return ch.name;
+  if (ch.locked_builtin) return `🔒 ${ch.name}`;
+  return ch.name;
+}
+
 export const PriorityFormulaPanel: React.FC<Props> = ({
   timeframe = 'daily',
   allColumns,
   columnDefaults = {},
   chains,
   activeChain,
+  liveAuto = null,
   workingSteps,
   workingOrderMode,
   isLockedDraftModified = false,
@@ -91,8 +105,26 @@ export const PriorityFormulaPanel: React.FC<Props> = ({
   const [showSaveModal, setShowSaveModal] = useState<boolean>(false);
 
   const isWeekly = timeframe === 'weekly';
+  const isEnsembleActive = Boolean(activeChain?.is_ensemble);
+  const ensembleMeta = isEnsembleActive ? liveAuto?.ensemble ?? null : null;
   const steps = workingSteps;
   const summary = scorecardData?.summary;
+
+  const groupedChains = useMemo(() => {
+    const baseBuiltins: PriorityChain[] = [];
+    const discoveryAndCustom: PriorityChain[] = [];
+    const ensembles: PriorityChain[] = [];
+    for (const ch of chains) {
+      if (ch.is_ensemble) {
+        ensembles.push(ch);
+      } else if (ch.locked_builtin) {
+        baseBuiltins.push(ch);
+      } else {
+        discoveryAndCustom.push(ch);
+      }
+    }
+    return { baseBuiltins, discoveryAndCustom, ensembles };
+  }, [chains]);
 
   const colMap = useMemo(() => {
     const m: Record<string, ColumnSchemaItem> = {};
@@ -208,7 +240,7 @@ export const PriorityFormulaPanel: React.FC<Props> = ({
   };
 
   const handleSaveIntoDiscoverySlot = async (slotNum: 1 | 2) => {
-    if (!activeChain) return;
+    if (!activeChain || activeChain.is_ensemble) return;
     const slotId = isWeekly ? `weekly_discovery_${slotNum}` : `daily_discovery_${slotNum}`;
     await onSaveChain({
       chain_id: slotId,
@@ -222,7 +254,7 @@ export const PriorityFormulaPanel: React.FC<Props> = ({
   };
 
   const handleSaveAsNewFormula = async () => {
-    if (!activeChain) return;
+    if (!activeChain || activeChain.is_ensemble) return;
     const cleanName = saveNewName.trim();
     await onSaveChain({
       name: cleanName || undefined,
@@ -242,7 +274,7 @@ export const PriorityFormulaPanel: React.FC<Props> = ({
   };
 
   const handleDeleteOrClearSlot = async () => {
-    if (!activeChain || activeChain.locked_builtin) return;
+    if (!activeChain || activeChain.locked_builtin || activeChain.is_ensemble) return;
     const wasDisc = Boolean(activeChain.is_discovery_slot);
     await onSaveChain({ delete_chain_id: activeChain.id });
     onNotify(
@@ -305,9 +337,21 @@ export const PriorityFormulaPanel: React.FC<Props> = ({
       <span className="rounded bg-slate-900 text-amber-300 px-2 py-0.5 font-bold">
         {activeChain.method_badge}
       </span>
-      <span dir="ltr" className="rounded bg-white border border-slate-300 text-slate-800 px-2 py-0.5 font-mono font-bold">
-        {enabledStepsPreview || '—'}
-      </span>
+      {isEnsembleActive ? (
+        <span className="rounded bg-indigo-50 border border-indigo-300 text-indigo-950 px-2 py-0.5 font-bold">
+          {ensembleMeta
+            ? `${ensembleMeta.vote_badge} · ${
+                ensembleMeta.pool_mode === 'aligned' ? 'Aligned' : 'Union'
+              } · N=${ensembleMeta.unique_twins_count}`
+            : activeChain.pool_mode === 'aligned'
+            ? 'استخر هم‌جهت اکثریت (Aligned)'
+            : 'استخر یکتای کل (Union)'}
+        </span>
+      ) : (
+        <span dir="ltr" className="rounded bg-white border border-slate-300 text-slate-800 px-2 py-0.5 font-mono font-bold">
+          {enabledStepsPreview || '—'}
+        </span>
+      )}
     </>
   ) : null;
 
@@ -376,9 +420,14 @@ export const PriorityFormulaPanel: React.FC<Props> = ({
           <button
             id="copy-chain-to-manual-btn"
             type="button"
+            disabled={isEnsembleActive}
             onClick={onCopyChainToManualFilters}
-            className="h-7 px-2.5 rounded-md border border-sky-300 bg-sky-50 hover:bg-sky-100 text-sky-900 text-[11px] font-bold flex items-center gap-1"
-            title="کپی مقادیر هدف در ستون‌های زنجیره اولویت فعال به پنل فیلتر دستی اکسل"
+            className="h-7 px-2.5 rounded-md border border-sky-300 bg-sky-50 hover:bg-sky-100 text-sky-900 text-[11px] font-bold flex items-center gap-1 disabled:opacity-40 disabled:cursor-not-allowed"
+            title={
+              isEnsembleActive
+                ? 'در حالت فرمول توافقی چندپایه، کپی مستقیم پله‌ها غیرفعال است (با دکمه پرش به هر عضو سوییچ کنید)'
+                : 'کپی مقادیر هدف در ستون‌های زنجیره اولویت فعال به پنل فیلتر دستی اکسل'
+            }
           >
             <CopyCheck className="h-3.5 w-3.5 text-sky-700" />
             <span>
@@ -519,18 +568,28 @@ export const PriorityFormulaPanel: React.FC<Props> = ({
         </div>
       </CollapsibleBox>
 
-      {/* Box 2: Collapsible Interactive Priority Formula & Step Column Dropdown Boxes (#1..#N) */}
+      {/* Box 2: Collapsible Interactive Priority Formula / Virtual Ensemble Anatomy */}
       {activeChain && (
         <CollapsibleBox
           storageKey="top_priority_chain"
-          title="فرمول اولویت فعال، اسلات‌های کشف ۱ و ۲ و باکس‌های انتخاب ستون (#1..#N)"
-          icon={<Layers className="h-3.5 w-3.5 text-sky-700" />}
+          title={
+            isEnsembleActive
+              ? 'فرمول اولویت فعال و کالبدشکافی زنده اعضای فرمول توافقی چندپایه (Read-Only Ensemble)'
+              : 'فرمول اولویت فعال، اسلات‌های کشف ۱ و ۲ و باکس‌های انتخاب ستون (#1..#N)'
+          }
+          icon={
+            isEnsembleActive ? (
+              <GitMerge className="h-3.5 w-3.5 text-indigo-700" />
+            ) : (
+              <Layers className="h-3.5 w-3.5 text-sky-700" />
+            )
+          }
           summaryPills={chainCollapsedPills}
           className="rounded-lg border border-slate-200 bg-slate-50/90 overflow-hidden"
           headerClassName="px-3 py-1.5 bg-slate-100/80 hover:bg-slate-200/50 transition-colors"
           bodyClassName="p-2.5 border-t border-slate-200 space-y-2.5"
         >
-          {/* Preset & Discovery Slot Selector + Min Samples + Order Mode + Quick Save Into Discovery 1 / 2 / New */}
+          {/* Preset, Discovery & Virtual Ensemble Selector + Controls */}
           <div className="flex flex-wrap items-center justify-between gap-2">
             <div className="flex flex-wrap items-center gap-2">
               <span className="text-xs font-extrabold text-slate-800">فرمول اولویت فعال:</span>
@@ -539,16 +598,47 @@ export const PriorityFormulaPanel: React.FC<Props> = ({
                 data-testid="active-priority-chain-select"
                 value={activeChain.id}
                 onChange={(e) => onSaveChain({ chain_id: e.target.value })}
-                className="h-7 rounded-md border border-slate-300 bg-white px-2 text-xs font-bold text-slate-900 focus:outline-none focus:ring-1 focus:ring-sky-600 max-w-md"
+                className="h-7 rounded-md border border-slate-300 bg-white px-2 text-xs font-bold text-slate-900 focus:outline-none focus:ring-1 focus:ring-sky-600 max-w-lg"
               >
-                {chains.map((ch) => (
-                  <option key={ch.id} value={ch.id}>
-                    {ch.locked_builtin ? `🔒 ${ch.name}` : ch.name}
-                  </option>
-                ))}
+                <optgroup label="🔒 فرمول‌های پایه قفل‌شده">
+                  {groupedChains.baseBuiltins.map((ch) => (
+                    <option key={ch.id} value={ch.id}>
+                      {formatChainOptionLabel(ch)}
+                    </option>
+                  ))}
+                </optgroup>
+
+                {groupedChains.discoveryAndCustom.length > 0 && (
+                  <optgroup label="🧪 اسلات‌های کشف و فرمول‌های سفارشی">
+                    {groupedChains.discoveryAndCustom.map((ch) => (
+                      <option key={ch.id} value={ch.id}>
+                        {formatChainOptionLabel(ch)}
+                      </option>
+                    ))}
+                  </optgroup>
+                )}
+
+                {groupedChains.ensembles.length > 0 && (
+                  <optgroup label="🤝 فرمول‌های توافقی چندپایه">
+                    {groupedChains.ensembles.map((ch) => (
+                      <option key={ch.id} value={ch.id}>
+                        {formatChainOptionLabel(ch)}
+                      </option>
+                    ))}
+                  </optgroup>
+                )}
               </select>
 
-              {activeChain.locked_builtin && (
+              {isEnsembleActive ? (
+                <span
+                  data-testid="locked-ensemble-badge"
+                  className="inline-flex items-center gap-1 rounded border border-indigo-300 bg-indigo-50 px-2 py-0.5 text-[10px] font-extrabold text-indigo-950"
+                  title="فرمول توافقی مجازی قفل است و هر عضو را دقیقاً با تنظیمات مستقل خودش بدون نشت داده اجرا می‌کند"
+                >
+                  <Lock className="h-3 w-3 text-indigo-700" />
+                  <span>توافقی قفل‌شده (Read-Only)</span>
+                </span>
+              ) : activeChain.locked_builtin ? (
                 <span
                   data-testid="locked-builtin-badge"
                   className="inline-flex items-center gap-1 rounded border border-slate-300 bg-white px-2 py-0.5 text-[10px] font-bold text-slate-700"
@@ -557,9 +647,9 @@ export const PriorityFormulaPanel: React.FC<Props> = ({
                   <Lock className="h-3 w-3 text-amber-600" />
                   <span>پایه قفل‌شده</span>
                 </span>
-              )}
+              ) : null}
 
-              {isLockedDraftModified && (
+              {!isEnsembleActive && isLockedDraftModified && (
                 <span className="inline-flex items-center gap-1.5 rounded border border-amber-300 bg-amber-50 px-2 py-0.5 text-[10px] font-bold text-amber-950">
                   <span>ویرایش موقت فعال (برای ماندگاری در کشف ۱ یا ۲ ذخیره کنید)</span>
                   {onRevertLockedDraft && (
@@ -574,42 +664,46 @@ export const PriorityFormulaPanel: React.FC<Props> = ({
                 </span>
               )}
 
-              <div className="inline-flex items-center gap-1 rounded-md border border-slate-300 bg-white px-2 h-7 text-[11px]">
-                <span className="text-slate-600 font-medium">حداقل ردیف مشابه اکسل:</span>
-                <select
-                  id="priority-min-samples-select"
-                  value={minSamples}
-                  onChange={(e) => {
-                    const n = Number(e.target.value);
-                    onChangeMinSamples(n);
-                    onUpdateWorkingChain({ min_samples: n });
-                  }}
-                  className="font-mono font-extrabold text-sky-800 bg-transparent focus:outline-none"
-                >
-                  {[1, 2, 3, 4, 5, 7, 10].map((n) => (
-                    <option key={n} value={n}>
-                      {n} ردیف
-                    </option>
-                  ))}
-                </select>
-              </div>
+              {!isEnsembleActive && (
+                <>
+                  <div className="inline-flex items-center gap-1 rounded-md border border-slate-300 bg-white px-2 h-7 text-[11px]">
+                    <span className="text-slate-600 font-medium">حداقل ردیف مشابه اکسل:</span>
+                    <select
+                      id="priority-min-samples-select"
+                      value={minSamples}
+                      onChange={(e) => {
+                        const n = Number(e.target.value);
+                        onChangeMinSamples(n);
+                        onUpdateWorkingChain({ min_samples: n });
+                      }}
+                      className="font-mono font-extrabold text-sky-800 bg-transparent focus:outline-none"
+                    >
+                      {[1, 2, 3, 4, 5, 7, 10].map((n) => (
+                        <option key={n} value={n}>
+                          {n} ردیف
+                        </option>
+                      ))}
+                    </select>
+                  </div>
 
-              <div className="inline-flex items-center gap-1 rounded-md border border-slate-300 bg-white px-2 h-7 text-[11px]">
-                <span className="text-slate-600 font-medium">ترتیب اعمال:</span>
-                <select
-                  id="priority-order-mode-select"
-                  value={workingOrderMode}
-                  onChange={(e) =>
-                    onUpdateWorkingChain({
-                      order_mode: e.target.value as 'priority' | 'largest_freq',
-                    })
-                  }
-                  className="font-bold text-slate-800 bg-transparent focus:outline-none"
-                >
-                  <option value="priority">به ترتیب اولویت ۱ ← ۲ ← ۳</option>
-                  <option value="largest_freq">گام‌به‌گام بیشترین تکرار همزادها</option>
-                </select>
-              </div>
+                  <div className="inline-flex items-center gap-1 rounded-md border border-slate-300 bg-white px-2 h-7 text-[11px]">
+                    <span className="text-slate-600 font-medium">ترتیب اعمال:</span>
+                    <select
+                      id="priority-order-mode-select"
+                      value={workingOrderMode}
+                      onChange={(e) =>
+                        onUpdateWorkingChain({
+                          order_mode: e.target.value as 'priority' | 'largest_freq',
+                        })
+                      }
+                      className="font-bold text-slate-800 bg-transparent focus:outline-none"
+                    >
+                      <option value="priority">به ترتیب اولویت ۱ ← ۲ ← ۳</option>
+                      <option value="largest_freq">گام‌به‌گام بیشترین تکرار همزادها</option>
+                    </select>
+                  </div>
+                </>
+              )}
             </div>
 
             {/* Quick Save Into Discovery 1 / Discovery 2 / + New Formula / Clear or Delete Slot */}
@@ -618,9 +712,14 @@ export const PriorityFormulaPanel: React.FC<Props> = ({
                 id="btn-panel-save-disc1"
                 data-testid="btn-panel-save-disc1"
                 type="button"
+                disabled={isEnsembleActive}
                 onClick={() => handleSaveIntoDiscoverySlot(1)}
-                className="h-7 px-2.5 rounded-md border border-indigo-300 bg-indigo-50 hover:bg-indigo-100 text-indigo-950 text-[11px] font-extrabold flex items-center gap-1"
-                title="ذخیره مستقیم پله‌های فعلی در اسلات دائمی «🧪 فرمول کشف ۱» بدون دست‌خوردن به فرمول‌های پایه"
+                className="h-7 px-2.5 rounded-md border border-indigo-300 bg-indigo-50 hover:bg-indigo-100 text-indigo-950 text-[11px] font-extrabold flex items-center gap-1 disabled:opacity-40 disabled:cursor-not-allowed"
+                title={
+                  isEnsembleActive
+                    ? 'فرمول توافقی چندپایه قابل ذخیره در اسلات کشف ۱ نیست'
+                    : 'ذخیره مستقیم پله‌های فعلی در اسلات دائمی «🧪 فرمول کشف ۱» بدون دست‌خوردن به فرمول‌های پایه'
+                }
               >
                 <Zap className="h-3 w-3 text-indigo-700" />
                 <span>ذخیره تغییرات در کشف ۱</span>
@@ -630,9 +729,14 @@ export const PriorityFormulaPanel: React.FC<Props> = ({
                 id="btn-panel-save-disc2"
                 data-testid="btn-panel-save-disc2"
                 type="button"
+                disabled={isEnsembleActive}
                 onClick={() => handleSaveIntoDiscoverySlot(2)}
-                className="h-7 px-2.5 rounded-md border border-violet-300 bg-violet-50 hover:bg-violet-100 text-violet-950 text-[11px] font-extrabold flex items-center gap-1"
-                title="ذخیره مستقیم پله‌های فعلی در اسلات دائمی «🧪 فرمول کشف ۲» بدون دست‌خوردن به فرمول‌های پایه یا کشف ۱"
+                className="h-7 px-2.5 rounded-md border border-violet-300 bg-violet-50 hover:bg-violet-100 text-violet-950 text-[11px] font-extrabold flex items-center gap-1 disabled:opacity-40 disabled:cursor-not-allowed"
+                title={
+                  isEnsembleActive
+                    ? 'فرمول توافقی چندپایه قابل ذخیره در اسلات کشف ۲ نیست'
+                    : 'ذخیره مستقیم پله‌های فعلی در اسلات دائمی «🧪 فرمول کشف ۲» بدون دست‌خوردن به فرمول‌های پایه یا کشف ۱'
+                }
               >
                 <Zap className="h-3 w-3 text-violet-700" />
                 <span>ذخیره در کشف ۲</span>
@@ -642,14 +746,16 @@ export const PriorityFormulaPanel: React.FC<Props> = ({
                 id="btn-panel-save-new"
                 data-testid="btn-panel-save-new"
                 type="button"
+                disabled={isEnsembleActive}
                 onClick={() => setShowSaveModal((v) => !v)}
-                className="h-7 px-2.5 rounded-md border border-emerald-300 bg-emerald-50 hover:bg-emerald-100 text-emerald-900 text-[11px] font-bold flex items-center gap-1"
+                className="h-7 px-2.5 rounded-md border border-emerald-300 bg-emerald-50 hover:bg-emerald-100 text-emerald-900 text-[11px] font-bold flex items-center gap-1 disabled:opacity-40 disabled:cursor-not-allowed"
               >
                 <Plus className="h-3 w-3" />
                 <span>+ فرمول جدید</span>
               </button>
 
               {!activeChain.locked_builtin &&
+                !isEnsembleActive &&
                 (!activeChain.is_discovery_slot || !activeChain.is_empty) && (
                   <button
                     id="btn-panel-delete-or-clear"
@@ -679,7 +785,7 @@ export const PriorityFormulaPanel: React.FC<Props> = ({
             </div>
           </div>
 
-          {showSaveModal && (
+          {!isEnsembleActive && showSaveModal && (
             <div className="flex flex-wrap items-center gap-2 rounded-md bg-white border border-emerald-300 p-2">
               <input
                 type="text"
@@ -705,153 +811,308 @@ export const PriorityFormulaPanel: React.FC<Props> = ({
             </div>
           )}
 
-          {/* Ordered Priority Step Boxes (#1 -> #2 -> #3 ...) with Direct In-Place Column Dropdowns */}
-          <div className="flex flex-wrap items-center gap-1.5">
-            {steps.map((st, idx) => {
-              const meta = colMap[st.col_key];
-              const emp = columnDefaults[st.col_key];
-              const isNum = emp ? emp.has_numeric_bounds : Boolean(meta?.has_numeric);
-              const inList = predictiveCols.some((c) => c.col_key === st.col_key);
-              const selectCols = inList || !meta ? predictiveCols : [meta, ...predictiveCols];
-
-              return (
-                <div
-                  key={`step-box-${idx}`}
-                  data-testid={`priority-step-box-${idx}`}
-                  className={`inline-flex items-center gap-1.5 rounded-lg border px-2 py-1 text-[11px] transition-all ${
-                    st.enabled
-                      ? 'bg-white border-sky-300 text-slate-900 shadow-2xs'
-                      : 'bg-slate-100 border-slate-200 text-slate-400 opacity-75'
-                  }`}
-                >
-                  <input
-                    type="checkbox"
-                    checked={st.enabled}
-                    onChange={() => handleToggleStep(idx)}
-                    className="h-3.5 w-3.5 accent-sky-700 cursor-pointer"
-                    title="روشن/خاموش موقت این اولویت بدون حذف از فرمول"
-                  />
-
-                  <span className="px-1.5 py-0.2 rounded bg-slate-900 text-amber-300 font-mono text-[10px] font-extrabold">
-                    #{idx + 1}
+          {/* Mode A: Live Ensemble Member Anatomy Card (when activeChain.is_ensemble is true) */}
+          {isEnsembleActive ? (
+            <div
+              data-testid="ensemble-anatomy-card"
+              className="rounded-xl border border-indigo-200 bg-white p-3 space-y-2.5 shadow-2xs"
+            >
+              <div className="flex flex-wrap items-center justify-between gap-2 pb-2 border-b border-slate-100 text-xs">
+                <div className="flex flex-wrap items-center gap-2">
+                  <span className="font-extrabold text-slate-900 flex items-center gap-1.5">
+                    <GitMerge className="h-4 w-4 text-indigo-700" />
+                    <span>کالبدشکافی زنده اعضای فرمول توافقی</span>
+                    {liveAuto?.target_date && (
+                      <span dir="ltr" className="font-mono text-sky-800">
+                        ({liveAuto.target_date})
+                      </span>
+                    )}
                   </span>
 
-                  {/* Direct In-Place Column Selector Dropdown */}
-                  <select
-                    dir="ltr"
-                    data-testid={`priority-step-col-select-${idx}`}
-                    value={st.col_key}
-                    onChange={(e) => handleChangeStepColumn(idx, e.target.value)}
-                    title={
-                      meta
-                        ? `تغییر مستقیم ستون پله #${idx + 1}: ${meta.excel_letter}:${meta.name} (${meta.persian_label})`
-                        : `تغییر مستقیم ستون پله #${idx + 1}`
-                    }
-                    className="h-5 rounded border border-slate-200 bg-slate-50/80 hover:bg-sky-50/70 px-1 font-mono text-[11px] font-bold text-slate-900 focus:outline-none focus:ring-1 focus:ring-sky-600 max-w-[175px] cursor-pointer"
-                  >
-                    {selectCols.map((c) => (
-                      <option key={c.col_key} value={c.col_key}>
-                        {c.excel_letter}:{c.name.replace('ELE-', '')} — {c.persian_label}
-                      </option>
-                    ))}
-                  </select>
+                  {ensembleMeta && (
+                    <>
+                      <span
+                        data-testid="ensemble-vote-badge"
+                        className={`rounded-full border px-2.5 py-0.5 font-extrabold text-[11px] ${
+                          ensembleMeta.predicted_dir === 'UP'
+                            ? 'bg-emerald-100 border-emerald-400 text-emerald-950'
+                            : 'bg-rose-100 border-rose-400 text-rose-950'
+                        }`}
+                      >
+                        {ensembleMeta.vote_badge}
+                      </span>
 
-                  {isNum ? (
+                      <span
+                        data-testid="ensemble-pool-mode-badge"
+                        className={`rounded border px-2 py-0.5 font-mono text-[11px] font-extrabold ${
+                          ensembleMeta.pool_mode === 'aligned'
+                            ? 'bg-teal-50 border-teal-300 text-teal-900'
+                            : 'bg-sky-50 border-sky-300 text-sky-900'
+                        }`}
+                      >
+                        {ensembleMeta.pool_mode === 'aligned'
+                          ? 'ALIGNED · استخر هم‌جهت اکثریت'
+                          : 'UNION · استخر یکتای کل اعضا'}
+                      </span>
+                    </>
+                  )}
+                </div>
+
+                {ensembleMeta && (
+                  <div className="flex flex-wrap items-center gap-1.5 text-[11px]">
+                    <span
+                      data-testid="ensemble-unique-twins-pill"
+                      className="rounded bg-slate-900 text-amber-300 px-2.5 py-0.5 font-mono font-extrabold ltr-num"
+                    >
+                      همزاد یکتای نهایی: {ensembleMeta.unique_twins_count} ({liveAuto?.up_count ?? 0}U /{' '}
+                      {liveAuto?.down_count ?? 0}D)
+                    </span>
+                    <span
+                      data-testid="ensemble-dedup-pill"
+                      className="rounded bg-amber-50 border border-amber-300 text-amber-950 px-2 py-0.5 font-bold"
+                    >
+                      اشتراک حذف‌شده: <b className="font-mono">{ensembleMeta.deduplicated_overlap_removed}</b> از{' '}
+                      <b className="font-mono">{ensembleMeta.raw_twins_sum}</b> همزاد خام
+                    </span>
+                    {ensembleMeta.empty_discovery_slots.length > 0 && (
+                      <span className="rounded bg-slate-100 border border-slate-300 text-slate-600 px-2 py-0.5 font-semibold">
+                        اسلات خالی فعلی: {ensembleMeta.empty_discovery_slots.join(' ، ')}
+                      </span>
+                    )}
+                  </div>
+                )}
+              </div>
+
+              {ensembleMeta ? (
+                <div className="grid grid-cols-1 md:grid-cols-3 lg:grid-cols-5 gap-2">
+                  {ensembleMeta.members.map((m) => {
+                    const isIncluded = m.pool_status === 'INCLUDED';
+                    return (
+                      <div
+                        key={m.chain_id}
+                        data-testid={`ensemble-member-card-${m.chain_id}`}
+                        className={`rounded-lg border p-2.5 flex flex-col justify-between gap-2 text-[11px] transition ${
+                          m.is_aligned
+                            ? 'border-emerald-300 bg-emerald-50/40'
+                            : isIncluded
+                            ? 'border-amber-300 bg-amber-50/40'
+                            : 'border-slate-200 bg-slate-100/75 opacity-85'
+                        }`}
+                      >
+                        <div className="space-y-1.5">
+                          <div className="flex items-center justify-between gap-1">
+                            <span className="font-extrabold text-slate-900">{m.short_label}</span>
+                            {m.is_aligned ? (
+                              <span className="inline-flex items-center gap-0.5 rounded bg-emerald-600 text-white px-1.5 py-0.2 text-[10px] font-extrabold">
+                                <CheckCircle2 className="h-3 w-3" />
+                                <span>✓ هم‌سو</span>
+                              </span>
+                            ) : (
+                              <span
+                                className={`inline-flex items-center gap-0.5 rounded px-1.5 py-0.2 text-[10px] font-extrabold ${
+                                  isIncluded
+                                    ? 'bg-amber-200 text-amber-950'
+                                    : 'bg-rose-100 text-rose-800 border border-rose-300'
+                                }`}
+                              >
+                                <XCircle className="h-3 w-3" />
+                                <span>{isIncluded ? '✕ اقلیت (در Union)' : '✕ اقلیت (حذف)'}</span>
+                              </span>
+                            )}
+                          </div>
+
+                          <div
+                            className="text-[10px] text-slate-600 font-medium line-clamp-1"
+                            title={m.name}
+                          >
+                            {m.name}
+                          </div>
+
+                          <div className="flex items-center justify-between gap-1 pt-0.5">
+                            <ResultBadge dir={m.predicted_dir} />
+                            <span dir="ltr" className="font-mono font-extrabold text-slate-900">
+                              {m.confidence_pct.toFixed(1)}%
+                            </span>
+                            <span dir="ltr" className="font-mono text-[10px] text-slate-600">
+                              N={m.final_count} ({m.up_count}U/{m.down_count}D)
+                            </span>
+                          </div>
+                        </div>
+
+                        <div className="flex items-center justify-between gap-1 pt-1.5 border-t border-slate-200/70">
+                          <span dir="ltr" className="font-mono text-[10px] text-slate-500">
+                            min={m.min_samples} · {m.order_mode === 'largest_freq' ? 'freq' : 'prio'}
+                          </span>
+                          <button
+                            type="button"
+                            data-testid={`jump-to-member-${m.chain_id}`}
+                            onClick={() => onSaveChain({ chain_id: m.chain_id })}
+                            className="px-2 py-0.5 rounded border border-sky-300 bg-white hover:bg-sky-50 text-sky-900 text-[10px] font-extrabold inline-flex items-center gap-0.5"
+                            title={`سوییچ فوری فرمول اولویت فعال به «${m.short_label}»`}
+                          >
+                            <span>پرش به عضو</span>
+                            <ArrowUpLeft className="h-3 w-3" />
+                          </button>
+                        </div>
+                      </div>
+                    );
+                  })}
+                </div>
+              ) : (
+                <div className="py-3 text-center text-xs text-slate-500">
+                  در حال بارگذاری کالبدشکافی زنده اعضای فرمول توافقی...
+                </div>
+              )}
+            </div>
+          ) : (
+            /* Mode B: Ordered Priority Step Boxes (#1 -> #2 -> #3 ...) with Direct In-Place Column Dropdowns */
+            <div className="flex flex-wrap items-center gap-1.5">
+              {steps.map((st, idx) => {
+                const meta = colMap[st.col_key];
+                const emp = columnDefaults[st.col_key];
+                const isNum = emp ? emp.has_numeric_bounds : Boolean(meta?.has_numeric);
+                const inList = predictiveCols.some((c) => c.col_key === st.col_key);
+                const selectCols = inList || !meta ? predictiveCols : [meta, ...predictiveCols];
+
+                return (
+                  <div
+                    key={`step-box-${idx}`}
+                    data-testid={`priority-step-box-${idx}`}
+                    className={`inline-flex items-center gap-1.5 rounded-lg border px-2 py-1 text-[11px] transition-all ${
+                      st.enabled
+                        ? 'bg-white border-sky-300 text-slate-900 shadow-2xs'
+                        : 'bg-slate-100 border-slate-200 text-slate-400 opacity-75'
+                    }`}
+                  >
+                    <input
+                      type="checkbox"
+                      checked={st.enabled}
+                      onChange={() => handleToggleStep(idx)}
+                      className="h-3.5 w-3.5 accent-sky-700 cursor-pointer"
+                      title="روشن/خاموش موقت این اولویت بدون حذف از فرمول"
+                    />
+
+                    <span className="px-1.5 py-0.2 rounded bg-slate-900 text-amber-300 font-mono text-[10px] font-extrabold">
+                      #{idx + 1}
+                    </span>
+
+                    {/* Direct In-Place Column Selector Dropdown */}
+                    <select
+                      dir="ltr"
+                      data-testid={`priority-step-col-select-${idx}`}
+                      value={st.col_key}
+                      onChange={(e) => handleChangeStepColumn(idx, e.target.value)}
+                      title={
+                        meta
+                          ? `تغییر مستقیم ستون پله #${idx + 1}: ${meta.excel_letter}:${meta.name} (${meta.persian_label})`
+                          : `تغییر مستقیم ستون پله #${idx + 1}`
+                      }
+                      className="h-5 rounded border border-slate-200 bg-slate-50/80 hover:bg-sky-50/70 px-1 font-mono text-[11px] font-bold text-slate-900 focus:outline-none focus:ring-1 focus:ring-sky-600 max-w-[175px] cursor-pointer"
+                    >
+                      {selectCols.map((c) => (
+                        <option key={c.col_key} value={c.col_key}>
+                          {c.excel_letter}:{c.name.replace('ELE-', '')} — {c.persian_label}
+                        </option>
+                      ))}
+                    </select>
+
+                    {isNum ? (
+                      <input
+                        dir="ltr"
+                        data-testid={`priority-step-tol-input-${idx}`}
+                        type="number"
+                        step="any"
+                        min={0}
+                        value={st.tolerance}
+                        onChange={(e) =>
+                          handleChangeStepTol(idx, Math.max(0, Number(e.target.value) || 0))
+                        }
+                        title="دامنه عددی اطراف مقدار هدف (±0 برای تطبیق دقیق)"
+                        className="h-5 w-14 rounded border border-slate-300 bg-slate-50 px-1 font-mono text-[10px] font-bold text-sky-800"
+                      />
+                    ) : (
+                      <span
+                        data-testid={`priority-step-exact-badge-${idx}`}
+                        className="rounded bg-slate-100 px-1 text-[10px] text-slate-600 font-bold"
+                      >
+                        دقیق
+                      </span>
+                    )}
+
+                    <div className="inline-flex items-center border-r border-slate-200 pr-1 gap-0.5">
+                      <button
+                        type="button"
+                        disabled={idx === 0}
+                        onClick={() => handleMoveStep(idx, -1)}
+                        className="p-0.5 hover:bg-slate-100 rounded disabled:opacity-25"
+                        title="افزایش اولویت"
+                      >
+                        <ArrowRight className="h-3 w-3" />
+                      </button>
+                      <button
+                        type="button"
+                        disabled={idx === steps.length - 1}
+                        onClick={() => handleMoveStep(idx, 1)}
+                        className="p-0.5 hover:bg-slate-100 rounded disabled:opacity-25"
+                        title="کاهش اولویت"
+                      >
+                        <ArrowLeft className="h-3 w-3" />
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => handleRemoveStep(idx)}
+                        className="p-0.5 hover:bg-rose-50 text-slate-400 hover:text-rose-600 rounded"
+                        title="حذف از زنجیره اولویت"
+                      >
+                        <X className="h-3 w-3" />
+                      </button>
+                    </div>
+                  </div>
+                );
+              })}
+
+              {/* Inline + Add Any Predictive Column to Priority Chain */}
+              <div className="inline-flex items-center gap-1 rounded-lg border border-dashed border-slate-300 bg-white px-2 py-1">
+                <select
+                  id="priority-add-column-select"
+                  value={addColKey}
+                  onChange={(e) => handleSelectAddCol(e.target.value)}
+                  className="h-5 text-[11px] bg-transparent text-slate-700 focus:outline-none max-w-[180px]"
+                >
+                  <option value="">+ افزودن ستون از ۹۴ ستون...</option>
+                  {predictiveCols.map((c) => (
+                    <option key={c.col_key} value={c.col_key}>
+                      {c.excel_letter}:{c.name} ({c.persian_label})
+                    </option>
+                  ))}
+                </select>
+                {addColKey &&
+                  (columnDefaults[addColKey]
+                    ? columnDefaults[addColKey].has_numeric_bounds
+                    : colMap[addColKey]?.has_numeric) && (
                     <input
                       dir="ltr"
-                      data-testid={`priority-step-tol-input-${idx}`}
                       type="number"
                       step="any"
                       min={0}
-                      value={st.tolerance}
-                      onChange={(e) =>
-                        handleChangeStepTol(idx, Math.max(0, Number(e.target.value) || 0))
-                      }
-                      title="دامنه عددی اطراف مقدار هدف (±0 برای تطبیق دقیق)"
-                      className="h-5 w-14 rounded border border-slate-300 bg-slate-50 px-1 font-mono text-[10px] font-bold text-sky-800"
+                      value={addTol}
+                      onChange={(e) => setAddTol(e.target.value)}
+                      placeholder="±Tol"
+                      className="h-5 w-14 rounded border border-slate-300 px-1 font-mono text-[10px]"
                     />
-                  ) : (
-                    <span
-                      data-testid={`priority-step-exact-badge-${idx}`}
-                      className="rounded bg-slate-100 px-1 text-[10px] text-slate-600 font-bold"
-                    >
-                      دقیق
-                    </span>
                   )}
-
-                  <div className="inline-flex items-center border-r border-slate-200 pr-1 gap-0.5">
-                    <button
-                      type="button"
-                      disabled={idx === 0}
-                      onClick={() => handleMoveStep(idx, -1)}
-                      className="p-0.5 hover:bg-slate-100 rounded disabled:opacity-25"
-                      title="افزایش اولویت"
-                    >
-                      <ArrowRight className="h-3 w-3" />
-                    </button>
-                    <button
-                      type="button"
-                      disabled={idx === steps.length - 1}
-                      onClick={() => handleMoveStep(idx, 1)}
-                      className="p-0.5 hover:bg-slate-100 rounded disabled:opacity-25"
-                      title="کاهش اولویت"
-                    >
-                      <ArrowLeft className="h-3 w-3" />
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => handleRemoveStep(idx)}
-                      className="p-0.5 hover:bg-rose-50 text-slate-400 hover:text-rose-600 rounded"
-                      title="حذف از زنجیره اولویت"
-                    >
-                      <X className="h-3 w-3" />
-                    </button>
-                  </div>
-                </div>
-              );
-            })}
-
-            {/* Inline + Add Any Predictive Column to Priority Chain */}
-            <div className="inline-flex items-center gap-1 rounded-lg border border-dashed border-slate-300 bg-white px-2 py-1">
-              <select
-                id="priority-add-column-select"
-                value={addColKey}
-                onChange={(e) => handleSelectAddCol(e.target.value)}
-                className="h-5 text-[11px] bg-transparent text-slate-700 focus:outline-none max-w-[180px]"
-              >
-                <option value="">+ افزودن ستون از ۹۴ ستون...</option>
-                {predictiveCols.map((c) => (
-                  <option key={c.col_key} value={c.col_key}>
-                    {c.excel_letter}:{c.name} ({c.persian_label})
-                  </option>
-                ))}
-              </select>
-              {addColKey &&
-                (columnDefaults[addColKey]
-                  ? columnDefaults[addColKey].has_numeric_bounds
-                  : colMap[addColKey]?.has_numeric) && (
-                  <input
-                    dir="ltr"
-                    type="number"
-                    step="any"
-                    min={0}
-                    value={addTol}
-                    onChange={(e) => setAddTol(e.target.value)}
-                    placeholder="±Tol"
-                    className="h-5 w-14 rounded border border-slate-300 px-1 font-mono text-[10px]"
-                  />
-                )}
-              <button
-                type="button"
-                disabled={!addColKey}
-                onClick={handleAddStep}
-                className="h-5 px-2 rounded bg-sky-700 hover:bg-sky-800 text-white text-[10px] font-bold flex items-center gap-0.5 disabled:opacity-35"
-              >
-                <Plus className="h-3 w-3" />
-                <span>افزودن</span>
-              </button>
+                <button
+                  type="button"
+                  disabled={!addColKey}
+                  onClick={handleAddStep}
+                  className="h-5 px-2 rounded bg-sky-700 hover:bg-sky-800 text-white text-[10px] font-bold flex items-center gap-0.5 disabled:opacity-35"
+                >
+                  <Plus className="h-3 w-3" />
+                  <span>افزودن</span>
+                </button>
+              </div>
             </div>
-          </div>
+          )}
         </CollapsibleBox>
       )}
     </section>

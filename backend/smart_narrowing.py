@@ -246,11 +246,177 @@ DEFAULT_WEEKLY_PRIORITY_CHAINS: List[Dict[str, Any]] = [
             {"col_key": "ELE-FINAL-4", "mode": "range", "tolerance": 1.0, "enabled": True},
         ],
     },
+    {
+        "id": "gold-weekly-astro-spread",
+        "timeframe": "weekly",
+        "locked_builtin": True,
+        "is_discovery_slot": False,
+        "is_empty": False,
+        "slot_type": "builtin",
+        "name": "فرمول هفتگی ۴ · قدرت نجومی و رژیم اسپرد (Astro_Power_Pct ← Spread_Regime ← Polarity_Lock ← Channel_C ← Harmony_Ratio)",
+        "method_badge": "WEEKLY-ASTRO-SPREAD",
+        "order_mode": "priority",
+        "min_samples": 4,
+        "max_cap": None,
+        "steps": [
+            {"col_key": "Astro_Power_Pct", "mode": "range", "tolerance": 8.0, "enabled": True},
+            {"col_key": "Spread_Regime", "mode": "exact", "tolerance": 0.0, "enabled": True},
+            {"col_key": "Polarity_Lock", "mode": "exact", "tolerance": 0.0, "enabled": True},
+            {"col_key": "Channel_C_Score", "mode": "range", "tolerance": 14.0, "enabled": True},
+            {"col_key": "Harmony_Ratio", "mode": "range", "tolerance": 0.08, "enabled": True},
+        ],
+    },
+    {
+        "id": "gold-weekly-dom-outer",
+        "timeframe": "weekly",
+        "locked_builtin": True,
+        "is_discovery_slot": False,
+        "is_empty": False,
+        "slot_type": "builtin",
+        "name": "فرمول هفتگی ۵ · عناصر غالب و سیارات بیرونی (Dom_Elem_1 ← Dom_Elem_2 ← Outer5_Net ← Interaction_Regime ← ELE-FINAL-1)",
+        "method_badge": "WEEKLY-DOM-OUTER",
+        "order_mode": "priority",
+        "min_samples": 4,
+        "max_cap": None,
+        "steps": [
+            {"col_key": "Dom_Elem_1", "mode": "exact", "tolerance": 0.0, "enabled": True},
+            {"col_key": "Dom_Elem_2", "mode": "exact", "tolerance": 0.0, "enabled": True},
+            {"col_key": "Outer5_Net", "mode": "range", "tolerance": 14.0, "enabled": True},
+            {"col_key": "Interaction_Regime", "mode": "exact", "tolerance": 0.0, "enabled": True},
+            {"col_key": "ELE-FINAL-1", "mode": "range", "tolerance": 1.0, "enabled": True},
+        ],
+    },
 ]
 
 BUILTIN_DAILY_CHAIN_IDS: Tuple[str, ...] = tuple(c["id"] for c in DEFAULT_PRIORITY_CHAINS)
 BUILTIN_WEEKLY_CHAIN_IDS: Tuple[str, ...] = tuple(c["id"] for c in DEFAULT_WEEKLY_PRIORITY_CHAINS)
 ALL_BUILTIN_CHAIN_IDS: set[str] = set(BUILTIN_DAILY_CHAIN_IDS) | set(BUILTIN_WEEKLY_CHAIN_IDS)
+
+ENSEMBLE_CHAIN_SPECS: Dict[str, Tuple[Dict[str, Any], ...]] = {
+    "daily": (
+        {
+            "id": "ens_base3_union",
+            "name": "🔒 توافق ۳ پایه (۱+۲+۳) · استخر یکتای کل (Union)",
+            "method_badge": "ENS-BASE3-UNION",
+            "ensemble_group": "base3",
+            "pool_mode": "union",
+        },
+        {
+            "id": "ens_base3_aligned",
+            "name": "🔒 توافق ۳ پایه (۱+۲+۳) · استخر هم‌جهت اکثریت (Aligned)",
+            "method_badge": "ENS-BASE3-ALIGNED",
+            "ensemble_group": "base3",
+            "pool_mode": "aligned",
+        },
+        {
+            "id": "ens_ref3_union",
+            "name": "🔒 توافق مرجع (پایه ۱ + کشف ۱ و ۲) · استخر یکتای کل (Union)",
+            "method_badge": "ENS-REF3-UNION",
+            "ensemble_group": "ref3",
+            "pool_mode": "union",
+        },
+        {
+            "id": "ens_ref3_aligned",
+            "name": "🔒 توافق مرجع (پایه ۱ + کشف ۱ و ۲) · استخر هم‌جهت اکثریت (Aligned)",
+            "method_badge": "ENS-REF3-ALIGNED",
+            "ensemble_group": "ref3",
+            "pool_mode": "aligned",
+        },
+        {
+            "id": "ens_base5_union",
+            "name": "🔒 اَبَرتوافق ۵ پایه (۱ تا ۵) · استخر یکتای کل (Union)",
+            "method_badge": "ENS-BASE5-UNION",
+            "ensemble_group": "base5",
+            "pool_mode": "union",
+        },
+        {
+            "id": "ens_base5_aligned",
+            "name": "🔒 اَبَرتوافق ۵ پایه (۱ تا ۵) · استخر هم‌جهت اکثریت (Aligned)",
+            "method_badge": "ENS-BASE5-ALIGNED",
+            "ensemble_group": "base5",
+            "pool_mode": "aligned",
+        },
+    ),
+    "weekly": (
+        {
+            "id": "weekly_ens_base3_union",
+            "name": "🔒 توافق ۳ پایه (۱+۲+۳) · استخر یکتای کل (Union)",
+            "method_badge": "W-ENS-BASE3-UNION",
+            "ensemble_group": "base3",
+            "pool_mode": "union",
+        },
+        {
+            "id": "weekly_ens_base3_aligned",
+            "name": "🔒 توافق ۳ پایه (۱+۲+۳) · استخر هم‌جهت اکثریت (Aligned)",
+            "method_badge": "W-ENS-BASE3-ALIGNED",
+            "ensemble_group": "base3",
+            "pool_mode": "aligned",
+        },
+        {
+            "id": "weekly_ens_ref3_union",
+            "name": "🔒 توافق مرجع (پایه ۱ + کشف ۱ و ۲) · استخر یکتای کل (Union)",
+            "method_badge": "W-ENS-REF3-UNION",
+            "ensemble_group": "ref3",
+            "pool_mode": "union",
+        },
+        {
+            "id": "weekly_ens_ref3_aligned",
+            "name": "🔒 توافق مرجع (پایه ۱ + کشف ۱ و ۲) · استخر هم‌جهت اکثریت (Aligned)",
+            "method_badge": "W-ENS-REF3-ALIGNED",
+            "ensemble_group": "ref3",
+            "pool_mode": "aligned",
+        },
+        {
+            "id": "weekly_ens_base5_union",
+            "name": "🔒 اَبَرتوافق ۵ پایه (۱ تا ۵) · استخر یکتای کل (Union)",
+            "method_badge": "W-ENS-BASE5-UNION",
+            "ensemble_group": "base5",
+            "pool_mode": "union",
+        },
+        {
+            "id": "weekly_ens_base5_aligned",
+            "name": "🔒 اَبَرتوافق ۵ پایه (۱ تا ۵) · استخر هم‌جهت اکثریت (Aligned)",
+            "method_badge": "W-ENS-BASE5-ALIGNED",
+            "ensemble_group": "base5",
+            "pool_mode": "aligned",
+        },
+    ),
+}
+
+ENSEMBLE_SPECS_BY_ID: Dict[str, Dict[str, Any]] = {
+    spec["id"]: {"timeframe": tf_k, **spec}
+    for tf_k, specs in ENSEMBLE_CHAIN_SPECS.items()
+    for spec in specs
+}
+ALL_ENSEMBLE_CHAIN_IDS: set[str] = set(ENSEMBLE_SPECS_BY_ID.keys())
+
+
+def build_virtual_ensemble_chains(timeframe: str = "daily") -> List[Dict[str, Any]]:
+    """Build the 6 read-only locked virtual ensemble chains for the requested timeframe."""
+    tf_k = "weekly" if str(timeframe or "daily").strip().lower() == "weekly" else "daily"
+    out: List[Dict[str, Any]] = []
+    for spec in ENSEMBLE_CHAIN_SPECS[tf_k]:
+        out.append(
+            {
+                "id": spec["id"],
+                "timeframe": tf_k,
+                "locked_builtin": True,
+                "is_ensemble": True,
+                "is_discovery_slot": False,
+                "is_empty": False,
+                "slot_type": "ensemble",
+                "ensemble_group": spec["ensemble_group"],
+                "pool_mode": spec["pool_mode"],
+                "name": spec["name"],
+                "method_badge": spec["method_badge"],
+                "order_mode": "priority",
+                "min_samples": 4 if tf_k == "weekly" else 5,
+                "max_cap": None,
+                "steps": [],
+            }
+        )
+    return out
+
 
 DISCOVERY_SLOT_SPECS: Dict[str, Tuple[Tuple[str, int, str, str], ...]] = {
     "daily": (
@@ -657,6 +823,8 @@ class SmartNarrowingEngine:
     def __init__(self) -> None:
         self._lock = threading.RLock()
         self._cache: Dict[Tuple[str, str], Tuple[int, _IndexedDataset]] = {}
+        self._member_eval_cache: Dict[Tuple[Any, ...], Dict[int, Dict[str, Any]]] = {}
+        self._ensemble_window_cache: Dict[Tuple[Any, ...], Dict[str, Any]] = {}
 
     def _get_indexed(
         self,
@@ -682,6 +850,12 @@ class SmartNarrowingEngine:
             for k in list(self._cache.keys()):
                 if k[0] == profile_id:
                     self._cache.pop(k, None)
+            for mk in list(self._member_eval_cache.keys()):
+                if mk[0] == profile_id:
+                    self._member_eval_cache.pop(mk, None)
+            for ek in list(self._ensemble_window_cache.keys()):
+                if ek[0] == profile_id:
+                    self._ensemble_window_cache.pop(ek, None)
 
     def get_settled_closes_map(self, profile_id: str, parquet_path: Path) -> Dict[str, float]:
         """Return `{date_str: close_price}` for all valid settled daily & weekly rows in O(N) memory scan."""
@@ -881,6 +1055,909 @@ class SmartNarrowingEngine:
             "has_discovery": total_eval >= 2,
             "badge_text": badge_text,
             "formulas": formulas_out,
+        }
+
+    # ---- Virtual Locked Ensemble Engine (6 Read-Only Multi-Base & Reference Ensembles: Union vs Aligned) ----
+    def _compile_member_chain(
+        self,
+        ch_obj: Dict[str, Any],
+        slot_type: str,
+        short_label: str,
+        tf: str,
+    ) -> Dict[str, Any]:
+        resolved = self._resolve_chain_steps(ch_obj.get("steps") or [])
+        safe_min = max(1, int(ch_obj.get("min_samples") or (4 if tf == "weekly" else 5)))
+        raw_cap = ch_obj.get("max_cap")
+        max_cap = int(raw_cap) if (raw_cap is not None and int(raw_cap) > 0) else None
+        ord_mode = str(ch_obj.get("order_mode") or "priority")
+        cid = str(ch_obj.get("id") or short_label)
+        sig = (
+            cid,
+            ord_mode,
+            safe_min,
+            max_cap,
+            tuple((sp.col_key, md, round(tl, 6)) for sp, md, tl in resolved),
+        )
+        return {
+            "chain_id": cid,
+            "slot_type": slot_type,
+            "short_label": short_label,
+            "name": str(ch_obj.get("name") or short_label),
+            "method_badge": str(ch_obj.get("method_badge") or cid.upper()),
+            "order_mode": ord_mode,
+            "min_samples": safe_min,
+            "max_cap": max_cap,
+            "resolved_chain": resolved,
+            "member_sig": sig,
+        }
+
+    def _resolve_ensemble_members(
+        self,
+        ensemble_id: str,
+        tf: str,
+        chains_for_tf: Optional[Sequence[Dict[str, Any]]] = None,
+    ) -> Tuple[Dict[str, Any], List[Dict[str, Any]], List[str]]:
+        ens_spec = ENSEMBLE_SPECS_BY_ID.get(str(ensemble_id or "").strip())
+        if ens_spec is None:
+            raise KeyError(f"فرمول توافقی '{ensemble_id}' یافت نشد.")
+        base_list = DEFAULT_WEEKLY_PRIORITY_CHAINS if tf == "weekly" else DEFAULT_PRIORITY_CHAINS
+        by_id = {str(ch.get("id") or ""): ch for ch in (chains_for_tf or [])}
+        persian_nums = ("۱", "۲", "۳", "۴", "۵")
+
+        group = ens_spec["ensemble_group"]
+        compiled: List[Dict[str, Any]] = []
+        empty_slots: List[str] = []
+
+        if group == "base3":
+            for idx_b in range(min(3, len(base_list))):
+                b_ch = base_list[idx_b]
+                compiled.append(
+                    self._compile_member_chain(
+                        b_ch,
+                        f"builtin_{idx_b + 1}",
+                        f"پایه {persian_nums[idx_b]}",
+                        tf,
+                    )
+                )
+        elif group == "base5":
+            for idx_b in range(min(5, len(base_list))):
+                b_ch = base_list[idx_b]
+                compiled.append(
+                    self._compile_member_chain(
+                        b_ch,
+                        f"builtin_{idx_b + 1}",
+                        f"پایه {persian_nums[idx_b]}",
+                        tf,
+                    )
+                )
+        else:
+            # 'ref3': Base 1 + live Discovery 1 + live Discovery 2 (dynamically synced with top Formula Consensus)
+            compiled.append(
+                self._compile_member_chain(base_list[0], "builtin_1", "پایه ۱", tf)
+            )
+            disc1_id = "weekly_discovery_1" if tf == "weekly" else "daily_discovery_1"
+            disc2_id = "weekly_discovery_2" if tf == "weekly" else "daily_discovery_2"
+            for slot_type, short_lbl, sid in (
+                ("discovery_1", "کشف ۱", disc1_id),
+                ("discovery_2", "کشف ۲", disc2_id),
+            ):
+                ch_obj = by_id.get(sid)
+                if ch_obj and not ch_obj.get("is_empty", False) and (ch_obj.get("steps") or []):
+                    compiled.append(self._compile_member_chain(ch_obj, slot_type, short_lbl, tf))
+                else:
+                    empty_slots.append(short_lbl)
+
+        return ens_spec, compiled, empty_slots
+
+    def _get_cached_member_eval(
+        self,
+        profile_id: str,
+        pq_mtime: int,
+        idx_ds: _IndexedDataset,
+        member: Dict[str, Any],
+        target_pos: int,
+        initial_pool_mask: int,
+        use_cache: bool = True,
+    ) -> Dict[str, Any]:
+        cache_key = (profile_id, idx_ds.timeframe, pq_mtime, member["member_sig"])
+        if use_cache:
+            with self._lock:
+                by_pos = self._member_eval_cache.get(cache_key)
+                if by_pos is not None and target_pos in by_pos:
+                    return by_pos[target_pos]
+
+        ev = self._evaluate_day_narrowing(
+            idx_ds=idx_ds,
+            target_pos=target_pos,
+            initial_pool_mask=initial_pool_mask,
+            resolved_chain=member["resolved_chain"],
+            safe_min=member["min_samples"],
+            max_cap=member["max_cap"],
+            order_mode=member["order_mode"],
+            record_trace=False,
+        )
+        p_mask = ev["pool_mask"]
+        if initial_pool_mask != 0:
+            p_mask &= initial_pool_mask
+        up_c = (p_mask & idx_ds.up_mask).bit_count()
+        fin_n = p_mask.bit_count()
+        dn_c = fin_n - up_c
+        p_dir = ev["predicted_dir"]
+        conf_pct = round(max(up_c, dn_c) / fin_n * 100.0, 1) if fin_n > 0 else 50.0
+        max_twin_dt: Optional[str] = None
+        if initial_pool_mask != 0 and p_mask != 0:
+            msb = p_mask.bit_length() - 1
+            if 0 <= msb < len(idx_ds.settled_dates):
+                max_twin_dt = idx_ds.settled_dates[msb]
+
+        compact_ev = {
+            "pool_mask": p_mask,
+            "up_count": up_c,
+            "down_count": dn_c,
+            "final_count": fin_n,
+            "predicted_dir": p_dir,
+            "confidence_pct": conf_pct,
+            "tie_broken_by": ev["tie_broken_by"],
+            "applied_steps": ev["applied_steps"],
+            "skipped_steps": ev["skipped_steps"],
+            "applied_summary": ev["applied_summary"],
+            "max_twin_date": max_twin_dt,
+        }
+        if use_cache:
+            with self._lock:
+                bucket = self._member_eval_cache.setdefault(cache_key, {})
+                if len(bucket) > 5000:
+                    bucket.clear()
+                bucket[target_pos] = compact_ev
+        return compact_ev
+
+    def _evaluate_ensemble_at_pos(
+        self,
+        profile_id: str,
+        pq_mtime: int,
+        idx_ds: _IndexedDataset,
+        target_pos: int,
+        initial_pool_mask: int,
+        ens_spec: Dict[str, Any],
+        compiled_members: Sequence[Dict[str, Any]],
+        empty_slots: Sequence[str] = (),
+        use_cache: bool = True,
+        build_details: bool = False,
+    ) -> Dict[str, Any]:
+        raw_evals: List[Tuple[Dict[str, Any], Dict[str, Any]]] = []
+        up_votes = 0
+        down_votes = 0
+
+        for m_def in compiled_members:
+            m_ev = self._get_cached_member_eval(
+                profile_id=profile_id,
+                pq_mtime=pq_mtime,
+                idx_ds=idx_ds,
+                member=m_def,
+                target_pos=target_pos,
+                initial_pool_mask=initial_pool_mask,
+                use_cache=use_cache,
+            )
+            if m_ev["predicted_dir"] == "UP":
+                up_votes += 1
+            else:
+                down_votes += 1
+            raw_evals.append((m_def, m_ev))
+
+        tie_broken_by: Optional[str] = None
+        if up_votes > down_votes:
+            pred_dir = "UP"
+        elif down_votes > up_votes:
+            pred_dir = "DOWN"
+        else:
+            # Only reachable in ref3 when exactly 1 discovery slot is populated (2 members, 1-1 split)
+            best_pair = max(raw_evals, key=lambda pair: pair[1]["confidence_pct"])
+            pred_dir = best_pair[1]["predicted_dir"]
+            tie_broken_by = (
+                f"تساوی ۱-۱ مرجع ← خلوص بالاتر {best_pair[0]['short_label']} ({best_pair[1]['confidence_pct']}%)"
+            )
+
+        pool_mode = ens_spec["pool_mode"]
+        union_mask = 0
+        aligned_mask = 0
+        raw_included_sum = 0
+        included_pairs: List[Tuple[Dict[str, Any], Dict[str, Any]]] = []
+
+        for m_def, m_ev in raw_evals:
+            pm = m_ev["pool_mask"]
+            union_mask |= pm
+            is_al = m_ev["predicted_dir"] == pred_dir
+            if is_al:
+                aligned_mask |= pm
+            if pool_mode == "union" or is_al:
+                raw_included_sum += m_ev["final_count"]
+                included_pairs.append((m_def, m_ev))
+
+        final_pool_mask = union_mask if pool_mode == "union" else (aligned_mask if aligned_mask != 0 else union_mask)
+        if initial_pool_mask != 0:
+            final_pool_mask &= initial_pool_mask
+
+        final_n = final_pool_mask.bit_count()
+        up_c = (final_pool_mask & idx_ds.up_mask).bit_count()
+        dn_c = final_n - up_c
+        dedup_removed = max(0, raw_included_sum - final_n)
+        total_members = len(raw_evals)
+        agree_cnt = up_votes if pred_dir == "UP" else down_votes
+        is_unanimous = agree_cnt == total_members
+
+        if not build_details:
+            return {
+                "pool_mask": final_pool_mask,
+                "up_count": up_c,
+                "down_count": dn_c,
+                "final_count": final_n,
+                "predicted_dir": pred_dir,
+                "tie_broken_by": tie_broken_by,
+                "up_votes": up_votes,
+                "down_votes": down_votes,
+                "agree_count": agree_cnt,
+                "total_members": total_members,
+                "is_unanimous": is_unanimous,
+                "raw_twins_sum": raw_included_sum,
+                "deduplicated_overlap_removed": dedup_removed,
+                "applied_steps": agree_cnt,
+                "skipped_steps": total_members - agree_cnt,
+                "applied_summary": [
+                    f"توافق {agree_cnt}/{total_members} ({pool_mode.upper()})",
+                    f"N={final_n} یکتا",
+                ],
+                "steps_trace": [],
+            }
+
+        members_out: List[Dict[str, Any]] = []
+        steps_trace: List[Dict[str, Any]] = []
+        for step_idx, (m_def, m_ev) in enumerate(raw_evals, start=1):
+            is_al = m_ev["predicted_dir"] == pred_dir
+            p_status = "INCLUDED" if (pool_mode == "union" or is_al) else "EXCLUDED_MINORITY"
+            preview_str = " ➔ ".join(m_ev["applied_summary"][:4]) or "پایه کل تاریخچه"
+            members_out.append(
+                {
+                    "member_index": step_idx,
+                    "chain_id": m_def["chain_id"],
+                    "slot_type": m_def["slot_type"],
+                    "short_label": m_def["short_label"],
+                    "name": m_def["name"],
+                    "method_badge": m_def["method_badge"],
+                    "order_mode": m_def["order_mode"],
+                    "min_samples": m_def["min_samples"],
+                    "max_cap": m_def["max_cap"],
+                    "predicted_dir": m_ev["predicted_dir"],
+                    "confidence_pct": m_ev["confidence_pct"],
+                    "up_count": m_ev["up_count"],
+                    "down_count": m_ev["down_count"],
+                    "final_count": m_ev["final_count"],
+                    "applied_steps": m_ev["applied_steps"],
+                    "skipped_steps": m_ev["skipped_steps"],
+                    "applied_preview": preview_str,
+                    "is_aligned": is_al,
+                    "pool_status": p_status,
+                    "max_twin_date": m_ev["max_twin_date"],
+                }
+            )
+            steps_trace.append(
+                {
+                    "step": step_idx,
+                    "col_key": m_def["chain_id"],
+                    "excel_letter": f"M{step_idx}",
+                    "name": m_def["short_label"],
+                    "persian_label": m_def["name"],
+                    "mode": m_def["order_mode"],
+                    "tolerance": 0.0,
+                    "applied_value": f"{m_ev['predicted_dir']} ({m_ev['confidence_pct']}%) · {preview_str}",
+                    "clamped_bounds": None,
+                    "before_count": m_ev["final_count"],
+                    "after_count": final_n if p_status == "INCLUDED" else 0,
+                    "raw_candidate_count": m_ev["final_count"],
+                    "status": "APPLIED" if p_status == "INCLUDED" else "SKIPPED",
+                    "status_label": (
+                        "✓ INCLUDED (هم‌سو با اکثریت)"
+                        if is_al
+                        else (
+                            "✓ INCLUDED (استخر Union)"
+                            if p_status == "INCLUDED"
+                            else "✕ EXCLUDED_MINORITY (حذف اقلیت)"
+                        )
+                    ),
+                }
+            )
+
+        # Compute exact per-twin overlap count (1..5) and matched member labels
+        overlap_by_pos: Dict[int, Dict[str, Any]] = {}
+        overlap_by_date: Dict[str, Dict[str, Any]] = {}
+        overlap_dist: Dict[str, int] = {}
+        m_iter = final_pool_mask
+        while m_iter:
+            lsb = m_iter & -m_iter
+            sb = lsb.bit_length() - 1
+            r_pos = idx_ds.settled_positions[sb]
+            r_dt = idx_ds.settled_dates[sb]
+            inc_labels = [
+                m_def["short_label"]
+                for m_def, m_ev in included_pairs
+                if (m_ev["pool_mask"] >> sb) & 1
+            ]
+            all_ov = sum(1 for _, m_ev in raw_evals if (m_ev["pool_mask"] >> sb) & 1)
+            ov_cnt = max(1, len(inc_labels))
+            ov_key = str(ov_cnt)
+            overlap_dist[ov_key] = overlap_dist.get(ov_key, 0) + 1
+            meta_row = {
+                "overlap_count": ov_cnt,
+                "total_member_overlap_count": max(ov_cnt, all_ov),
+                "matched_members": inc_labels,
+            }
+            overlap_by_pos[r_pos] = meta_row
+            overlap_by_date[r_dt] = meta_row
+            m_iter ^= lsb
+
+        vote_badge = (
+            f"توافق {agree_cnt} از {total_members}: {pred_dir} ★"
+            if is_unanimous
+            else f"توافق {agree_cnt} از {total_members}: {pred_dir} ⚠️"
+        )
+        ensemble_meta = {
+            "ensemble_id": ens_spec["id"],
+            "name": ens_spec["name"],
+            "method_badge": ens_spec["method_badge"],
+            "ensemble_group": ens_spec["ensemble_group"],
+            "pool_mode": pool_mode,
+            "predicted_dir": pred_dir,
+            "up_votes": up_votes,
+            "down_votes": down_votes,
+            "agree_count": agree_cnt,
+            "total_members": total_members,
+            "included_members_count": len(included_pairs),
+            "excluded_members_count": total_members - len(included_pairs),
+            "is_unanimous": is_unanimous,
+            "vote_badge": vote_badge,
+            "raw_twins_sum": raw_included_sum,
+            "unique_twins_count": final_n,
+            "deduplicated_overlap_removed": dedup_removed,
+            "empty_discovery_slots": list(empty_slots),
+            "overlap_distribution": overlap_dist,
+            "members": members_out,
+        }
+
+        return {
+            "pool_mask": final_pool_mask,
+            "up_count": up_c,
+            "down_count": dn_c,
+            "final_count": final_n,
+            "predicted_dir": pred_dir,
+            "tie_broken_by": tie_broken_by,
+            "up_votes": up_votes,
+            "down_votes": down_votes,
+            "agree_count": agree_cnt,
+            "total_members": total_members,
+            "is_unanimous": is_unanimous,
+            "raw_twins_sum": raw_included_sum,
+            "deduplicated_overlap_removed": dedup_removed,
+            "applied_steps": agree_cnt,
+            "skipped_steps": total_members - agree_cnt,
+            "applied_summary": [
+                f"توافق {agree_cnt}/{total_members} ({pool_mode.upper()})",
+                f"N={final_n} یکتا",
+            ],
+            "steps_trace": steps_trace,
+            "ensemble_meta": ensemble_meta,
+            "overlap_by_pos": overlap_by_pos,
+            "overlap_by_date": overlap_by_date,
+        }
+
+    @staticmethod
+    def _fast_settled_tp1_tp2_hits(
+        idx_ds: _IndexedDataset,
+        sb_target: int,
+        pool_mask: int,
+        predicted_dir: str,
+    ) -> Tuple[int, int]:
+        """
+        Bit-for-bit identical TP1 (P25) and TP2 (P50) empirical hit check on a settled row `sb_target`
+        using the exact `pct` scaling and strict Walk-Forward `Date < Target` formula of `_compute_kalshi_empirical_targets`.
+        """
+        pos = idx_ds.settled_positions[sb_target]
+        actual_open = idx_ds.num_by_col[89][pos]
+        actual_close = idx_ds.num_by_col[90][pos]
+        if actual_close is None or math.isnan(actual_close) or math.isinf(actual_close) or actual_close <= 0:
+            return 0, 0
+
+        t_date = idx_ds.settled_dates[sb_target]
+        if actual_open is not None and not math.isnan(actual_open) and not math.isinf(actual_open) and actual_open > 0:
+            base_price = round(float(actual_open), 2)
+        else:
+            cutoff_sb = bisect.bisect_left(idx_ds.settled_dates, t_date)
+            base_price = 0.0
+            for sb_chk in range(cutoff_sb - 1, -1, -1):
+                cl_chk = idx_ds.settled_closes[sb_chk]
+                if cl_chk is not None and not math.isnan(cl_chk) and not math.isinf(cl_chk) and cl_chk > 0:
+                    base_price = round(round(float(cl_chk), 4), 2)
+                    break
+        if base_price <= 0:
+            return 0, 0
+
+        price_dec = 2 if base_price >= 50.0 else 4
+        wf_mask = idx_ds.walk_forward_pool_mask(t_date, include_today=False)
+        safe_mask = pool_mask & wf_mask & idx_ds.valid_settled_mask
+        if safe_mask == 0:
+            return 0, 0
+
+        is_down = predicted_dir == "DOWN"
+        aligned_mask = safe_mask & (idx_ds.down_mask if is_down else idx_ds.up_mask)
+        mags: List[float] = []
+        m_iter = aligned_mask
+        while m_iter:
+            lsb = m_iter & -m_iter
+            sb = lsb.bit_length() - 1
+            ret_v = idx_ds.settled_returns[sb]
+            p_close = base_price * (1.0 + ret_v / 100.0)
+            p_delta = p_close - base_price
+            mags.append((-p_delta) if is_down else p_delta)
+            m_iter ^= lsb
+
+        if not mags:
+            # Conservative zero-move anchor fallback when aligned subset is empty
+            t_p = round(base_price, price_dec)
+            hit = 1 if ((actual_close <= t_p + 1e-9) if is_down else (actual_close >= t_p - 1e-9)) else 0
+            return hit, hit
+
+        mags.sort()
+        m_len = len(mags)
+
+        def _hit_at_q(q: float) -> int:
+            pos_f = q * (m_len - 1)
+            lo_i = int(math.floor(pos_f))
+            hi_i = int(math.ceil(pos_f))
+            frac = pos_f - lo_i
+            mag_q = mags[lo_i] + frac * (mags[hi_i] - mags[lo_i])
+            raw_delta = -mag_q if is_down else mag_q
+            t_price = round(base_price + raw_delta, price_dec)
+            if is_down:
+                return 1 if (actual_close <= t_price + 1e-9) else 0
+            return 1 if (actual_close >= t_price - 1e-9) else 0
+
+        return _hit_at_q(0.25), _hit_at_q(0.50)
+
+    def compute_ensemble_leaderboard(
+        self,
+        profile_id: str,
+        parquet_path: Path,
+        chains_for_tf: Sequence[Dict[str, Any]],
+        timeframe: str = "daily",
+        target_date: Optional[str] = None,
+        include_self: bool = False,
+    ) -> Dict[str, Any]:
+        """
+        Evaluate & cache the up-to-7 unique member formulas (`پایه ۱..۵` + `کشف ۱ و ۲`) ONCE in strict
+        Walk-Forward (`Date < Target` / `Week_End_Date < Target`) and synthesize the 4-horizon scorecard,
+        TP1/TP2 Hit %, Avg Confidence %, Avg Unique Twins, 1Y PnL ($), Anti-Overfit Composite Score,
+        and Target Date Preview for all 6 virtual ensemble formulas in < 50ms.
+        """
+        t0 = time.perf_counter()
+        tf = _clean_timeframe(timeframe)
+        pq_mtime = parquet_path.stat().st_mtime_ns
+        idx_ds = self._get_indexed(profile_id, parquet_path, timeframe=tf)
+        if idx_ds.num_settled < 5:
+            raise ValueError("تعداد ردیف‌های تسویه‌شده دیتابیس کافی نیست.")
+
+        t_date = idx_ds.resolve_nearest_date(target_date)
+        t_pos = idx_ds.date_to_pos[t_date]
+        preview_pool_mask = idx_ds.walk_forward_pool_mask(t_date, include_today=bool(include_self))
+
+        if tf == "weekly":
+            win_keys = ("3m", "6m", "1y", "2y")
+            win_labels = (
+                "برد ۳ ماه (۱۳ هفته)",
+                "برد ۶ ماه (۲۶ هفته)",
+                "برد ۱ سال (۵۲ هفته)",
+                "برد ۲ سال (۱۰۴ هفته)",
+            )
+            start_w1 = max(1, idx_ds.num_settled - 13)
+            start_w2 = max(1, idx_ds.num_settled - 26)
+            start_w3 = max(1, idx_ds.num_settled - 52)
+            start_w4 = max(1, idx_ds.num_settled - 104)
+        else:
+            win_keys = ("1m", "3m", "6m", "1y")
+            win_labels = (
+                "برد ۱ ماه (~۲۲ روز)",
+                "برد ۳ ماه (~۶۵ روز)",
+                "برد ۶ ماه (~۱۳۰ روز)",
+                "برد ۱ سال (~۲۶۰ روز)",
+            )
+            last_dt = datetime.date.fromisoformat(idx_ds.settled_dates[-1])
+            d_1m, _ = _iso_week_monday((last_dt - datetime.timedelta(days=31)).isoformat())
+            d_3m, _ = _iso_week_monday((last_dt - datetime.timedelta(days=92)).isoformat())
+            d_6m, _ = _iso_week_monday((last_dt - datetime.timedelta(days=183)).isoformat())
+            d_1y, _ = _iso_week_monday((last_dt - datetime.timedelta(days=365)).isoformat())
+            start_w1 = max(1, bisect.bisect_left(idx_ds.settled_dates, d_1m))
+            start_w2 = max(1, bisect.bisect_left(idx_ds.settled_dates, d_3m))
+            start_w3 = max(1, bisect.bisect_left(idx_ds.settled_dates, d_6m))
+            start_w4 = max(1, bisect.bisect_left(idx_ds.settled_dates, d_1y))
+
+        eval_s_bits = list(range(start_w4, idx_ds.num_settled))
+        n_eval = len(eval_s_bits)
+        off_w1 = bisect.bisect_left(eval_s_bits, start_w1)
+        off_w2 = bisect.bisect_left(eval_s_bits, start_w2)
+        off_w3 = bisect.bisect_left(eval_s_bits, start_w3)
+
+        # Resolve all 6 ensemble specs and warm the unique up-to-7 member evaluations ONCE
+        ens_resolved: List[Tuple[Dict[str, Any], List[Dict[str, Any]], List[str]]] = []
+        unique_members: Dict[Tuple[Any, ...], Dict[str, Any]] = {}
+        for spec in ENSEMBLE_CHAIN_SPECS[tf]:
+            e_spec, c_members, emp_slots = self._resolve_ensemble_members(spec["id"], tf, chains_for_tf)
+            ens_resolved.append((e_spec, c_members, emp_slots))
+            for cm in c_members:
+                unique_members[cm["member_sig"]] = cm
+
+        wf_init_masks = [
+            idx_ds.walk_forward_pool_mask(idx_ds.settled_dates[sb], include_today=False)
+            for sb in eval_s_bits
+        ]
+        eval_positions = [idx_ds.settled_positions[sb] for sb in eval_s_bits]
+
+        # Dense per-member array over eval_s_bits for ultra-fast O(1) lookup across all 6 ensembles
+        dense_member_evals: Dict[Tuple[Any, ...], List[Dict[str, Any]]] = {}
+        for m_sig, cm in unique_members.items():
+            cache_key = (profile_id, tf, pq_mtime, m_sig)
+            with self._lock:
+                bucket = self._member_eval_cache.setdefault(cache_key, {})
+            arr: List[Dict[str, Any]] = []
+            for k_i, pos in enumerate(eval_positions):
+                cached_ev = bucket.get(pos)
+                if cached_ev is None:
+                    cached_ev = self._get_cached_member_eval(
+                        profile_id=profile_id,
+                        pq_mtime=pq_mtime,
+                        idx_ds=idx_ds,
+                        member=cm,
+                        target_pos=pos,
+                        initial_pool_mask=wf_init_masks[k_i],
+                        use_cache=True,
+                    )
+                arr.append(cached_ev)
+            dense_member_evals[m_sig] = arr
+
+        disc1_id = "weekly_discovery_1" if tf == "weekly" else "daily_discovery_1"
+        disc2_id = "weekly_discovery_2" if tf == "weekly" else "daily_discovery_2"
+        by_id = {str(ch.get("id") or ""): ch for ch in (chains_for_tf or [])}
+        has_disc1 = bool(
+            by_id.get(disc1_id)
+            and not by_id[disc1_id].get("is_empty", False)
+            and (by_id[disc1_id].get("steps") or [])
+        )
+        has_disc2 = bool(
+            by_id.get(disc2_id)
+            and not by_id[disc2_id].get("is_empty", False)
+            and (by_id[disc2_id].get("steps") or [])
+        )
+
+        up_mask_global = idx_ds.up_mask
+        actual_dirs_eval = [idx_ds.actual_dirs[pos] for pos in eval_positions]
+        pchg_eval = [float(idx_ds.num_by_col[91][pos] or 0.0) for pos in eval_positions]
+        tp_hit_memo: Dict[Tuple[int, int, str], Tuple[int, int]] = {}
+
+        ensembles_out: List[Dict[str, Any]] = []
+        for e_spec, c_members, emp_slots in ens_resolved:
+            pool_mode = e_spec["pool_mode"]
+            m_count = len(c_members)
+            win_cache_key = (
+                profile_id,
+                tf,
+                pq_mtime,
+                pool_mode,
+                tuple(cm["member_sig"] for cm in c_members),
+            )
+            with self._lock:
+                cached_win_bundle = self._ensemble_window_cache.get(win_cache_key)
+
+            if cached_win_bundle is not None:
+                s1 = cached_win_bundle["s1"]
+                s2 = cached_win_bundle["s2"]
+                s3 = cached_win_bundle["s3"]
+                s4 = cached_win_bundle["s4"]
+                tp1_pct_val = cached_win_bundle["tp1_pct_val"]
+                tp2_pct_val = cached_win_bundle["tp2_pct_val"]
+                avg_conf_val = cached_win_bundle["avg_conf_val"]
+                avg_twins_val = cached_win_bundle["avg_twins_val"]
+                pnl_1y_val = cached_win_bundle["pnl_1y_val"]
+                comp_score = cached_win_bundle["comp_score"]
+            else:
+                m_arrays = [dense_member_evals[cm["member_sig"]] for cm in c_members]
+
+                # Per-eval tuple: (is_win, pnl_usd, tp1_hit, tp2_hit, conf_pct, unique_twins)
+                per_k: List[Tuple[int, float, int, int, float, int]] = []
+                for k_i, sb in enumerate(eval_s_bits):
+                    u_votes = 0
+                    d_votes = 0
+                    u_mask = 0
+                    best_conf = -1.0
+                    best_dir = "UP"
+                    for m_arr in m_arrays:
+                        mev = m_arr[k_i]
+                        mdir = mev["predicted_dir"]
+                        if mdir == "UP":
+                            u_votes += 1
+                        else:
+                            d_votes += 1
+                        u_mask |= mev["pool_mask"]
+                        if mev["confidence_pct"] > best_conf:
+                            best_conf = mev["confidence_pct"]
+                            best_dir = mdir
+
+                    if u_votes > d_votes:
+                        p_dir = "UP"
+                    elif d_votes > u_votes:
+                        p_dir = "DOWN"
+                    else:
+                        p_dir = best_dir
+
+                    if pool_mode == "union":
+                        fin_mask = u_mask
+                    else:
+                        al_mask = 0
+                        for m_arr in m_arrays:
+                            mev = m_arr[k_i]
+                            if mev["predicted_dir"] == p_dir:
+                                al_mask |= mev["pool_mask"]
+                        fin_mask = al_mask if al_mask != 0 else u_mask
+
+                    fin_mask &= wf_init_masks[k_i]
+                    fin_n = fin_mask.bit_count()
+                    up_c = (fin_mask & up_mask_global).bit_count()
+                    dn_c = fin_n - up_c
+                    aligned_c = up_c if p_dir == "UP" else dn_c
+                    conf_v = (aligned_c / fin_n * 100.0) if fin_n > 0 else 50.0
+
+                    is_win = 1 if p_dir == actual_dirs_eval[k_i] else 0
+                    chg = pchg_eval[k_i]
+                    d_pnl = chg if p_dir == "UP" else -chg
+                    memo_k = (sb, fin_mask, p_dir)
+                    tp_pair = tp_hit_memo.get(memo_k)
+                    if tp_pair is None:
+                        tp_pair = self._fast_settled_tp1_tp2_hits(idx_ds, sb, fin_mask, p_dir)
+                        tp_hit_memo[memo_k] = tp_pair
+                    per_k.append((is_win, d_pnl, tp_pair[0], tp_pair[1], conf_v, fin_n))
+
+                def _agg_window(start_off: int, w_key: str, w_lbl: str) -> Dict[str, Any]:
+                    sub = per_k[start_off:]
+                    cnt = len(sub)
+                    if cnt == 0:
+                        return {
+                            "key": w_key,
+                            "label": w_lbl,
+                            "wins": 0,
+                            "losses": 0,
+                            "days": 0,
+                            "dropped": 0,
+                            "win_rate_pct": 0.0,
+                            "pnl_usd": 0.0,
+                            "tp1_hits": 0,
+                            "tp1_hit_pct": 0.0,
+                            "tp2_hits": 0,
+                            "tp2_hit_pct": 0.0,
+                            "avg_confidence_pct": 50.0,
+                            "avg_unique_twins": 0.0,
+                        }
+                    wins = sum(x[0] for x in sub)
+                    losses = cnt - wins
+                    pnl = round(sum(x[1] for x in sub), 2)
+                    tp1_h = sum(x[2] for x in sub)
+                    tp2_h = sum(x[3] for x in sub)
+                    avg_c = round(sum(x[4] for x in sub) / cnt, 1)
+                    avg_tw = round(sum(x[5] for x in sub) / cnt, 1)
+                    return {
+                        "key": w_key,
+                        "label": w_lbl,
+                        "wins": wins,
+                        "losses": losses,
+                        "days": cnt,
+                        "dropped": 0,
+                        "win_rate_pct": round(wins / cnt * 100.0, 2),
+                        "pnl_usd": pnl,
+                        "tp1_hits": tp1_h,
+                        "tp1_hit_pct": round(tp1_h / cnt * 100.0, 1),
+                        "tp2_hits": tp2_h,
+                        "tp2_hit_pct": round(tp2_h / cnt * 100.0, 1),
+                        "avg_confidence_pct": avg_c,
+                        "avg_unique_twins": avg_tw,
+                    }
+
+                s1 = _agg_window(off_w1, win_keys[0], win_labels[0])
+                s2 = _agg_window(off_w2, win_keys[1], win_labels[1])
+                s3 = _agg_window(off_w3, win_keys[2], win_labels[2])
+                s4 = _agg_window(0, win_keys[3], win_labels[3])
+
+                # 1-Year benchmark slice (`52W` = s3 in weekly; `~260D` = s4 in daily)
+                bench_1y = s3 if tf == "weekly" else s4
+                tp1_pct_val = bench_1y["tp1_hit_pct"]
+                tp2_pct_val = bench_1y["tp2_hit_pct"]
+                avg_conf_val = bench_1y["avg_confidence_pct"]
+                avg_twins_val = bench_1y["avg_unique_twins"]
+                pnl_1y_val = bench_1y["pnl_usd"]
+
+                if tf == "weekly":
+                    comp_score = round(
+                        s1["win_rate_pct"] * 0.26
+                        + s2["win_rate_pct"] * 0.34
+                        + s3["win_rate_pct"] * 0.26
+                        + s4["win_rate_pct"] * 0.14
+                        + tp1_pct_val * 0.04
+                        + (avg_conf_val - 50.0) * 0.03,
+                        2,
+                    )
+                else:
+                    comp_score = round(
+                        s1["win_rate_pct"] * 0.36
+                        + s2["win_rate_pct"] * 0.28
+                        + s3["win_rate_pct"] * 0.20
+                        + s4["win_rate_pct"] * 0.16
+                        + tp1_pct_val * 0.04
+                        + (avg_conf_val - 50.0) * 0.03,
+                        2,
+                    )
+
+                with self._lock:
+                    self._ensemble_window_cache[win_cache_key] = {
+                        "s1": s1,
+                        "s2": s2,
+                        "s3": s3,
+                        "s4": s4,
+                        "tp1_pct_val": tp1_pct_val,
+                        "tp2_pct_val": tp2_pct_val,
+                        "avg_conf_val": avg_conf_val,
+                        "avg_twins_val": avg_twins_val,
+                        "pnl_1y_val": pnl_1y_val,
+                        "comp_score": comp_score,
+                    }
+
+            # Compute Target Preview on t_date
+            t_ev = self._evaluate_ensemble_at_pos(
+                profile_id=profile_id,
+                pq_mtime=pq_mtime,
+                idx_ds=idx_ds,
+                target_pos=t_pos,
+                initial_pool_mask=preview_pool_mask,
+                ens_spec=e_spec,
+                compiled_members=c_members,
+                empty_slots=emp_slots,
+                use_cache=not include_self,
+                build_details=False,
+            )
+            t_kt = self._compute_kalshi_empirical_targets(
+                idx_ds=idx_ds,
+                target_pos=t_pos,
+                pool_mask=t_ev["pool_mask"],
+                predicted_dir=t_ev["predicted_dir"],
+                scaling_mode="pct",
+                include_ladder=False,
+                include_twins=False,
+            )
+            t_act = idx_ds.actual_dirs[t_pos]
+            if t_act == "PENDING":
+                t_outcome = "PENDING"
+            elif t_act in ("UP", "DOWN"):
+                t_outcome = "WIN" if t_ev["predicted_dir"] == t_act else "LOSS"
+            else:
+                t_outcome = "UNKNOWN"
+
+            t_fin = t_ev["final_count"]
+            t_aligned_c = t_ev["up_count"] if t_ev["predicted_dir"] == "UP" else t_ev["down_count"]
+            t_conf = round(t_aligned_c / t_fin * 100.0, 1) if t_fin > 0 else 50.0
+
+            target_preview = {
+                "target_date": t_date,
+                "actual_dir": t_act,
+                "outcome": t_outcome,
+                "predicted_dir": t_ev["predicted_dir"],
+                "up_votes": t_ev["up_votes"],
+                "down_votes": t_ev["down_votes"],
+                "agree_count": t_ev["agree_count"],
+                "total_members": m_count,
+                "is_unanimous": t_ev["is_unanimous"],
+                "vote_badge": f"{t_ev['agree_count']} از {m_count}",
+                "unique_twins": t_fin,
+                "raw_twins_sum": t_ev["raw_twins_sum"],
+                "deduplicated_overlap_removed": t_ev["deduplicated_overlap_removed"],
+                "up_twins": t_ev["up_count"],
+                "down_twins": t_ev["down_count"],
+                "confidence_pct": t_conf,
+                "base_price": t_kt["base_price"],
+                "tp1_price": t_kt["tp1"]["price"] if t_kt["tp1"] else None,
+                "tp1_pct": t_kt["tp1"]["pct"] if t_kt["tp1"] else None,
+                "tp2_price": t_kt["tp2"]["price"] if t_kt["tp2"] else None,
+                "tp2_pct": t_kt["tp2"]["pct"] if t_kt["tp2"] else None,
+            }
+
+            ensembles_out.append(
+                {
+                    "rank": 0,
+                    "chain_id": e_spec["id"],
+                    "name": e_spec["name"],
+                    "method_badge": e_spec["method_badge"],
+                    "timeframe": tf,
+                    "is_ensemble": True,
+                    "locked_builtin": True,
+                    "ensemble_group": e_spec["ensemble_group"],
+                    "pool_mode": pool_mode,
+                    "members_count": m_count,
+                    "member_labels": [cm["short_label"] for cm in c_members],
+                    "empty_discovery_slots": list(emp_slots),
+                    "dropped": 0,
+                    "coverage_pct": 100.0,
+                    "windows": {
+                        win_keys[0]: s1,
+                        win_keys[1]: s2,
+                        win_keys[2]: s3,
+                        win_keys[3]: s4,
+                    },
+                    "w1_key": win_keys[0],
+                    "w2_key": win_keys[1],
+                    "w3_key": win_keys[2],
+                    "w4_key": win_keys[3],
+                    "w1_label": win_labels[0],
+                    "w2_label": win_labels[1],
+                    "w3_label": win_labels[2],
+                    "w4_label": win_labels[3],
+                    "w1_win_rate": s1["win_rate_pct"],
+                    "w1_wins": s1["wins"],
+                    "w1_days": s1["days"],
+                    "w1_dropped": 0,
+                    "w1_pnl_usd": s1["pnl_usd"],
+                    "w2_win_rate": s2["win_rate_pct"],
+                    "w2_wins": s2["wins"],
+                    "w2_days": s2["days"],
+                    "w2_dropped": 0,
+                    "w2_pnl_usd": s2["pnl_usd"],
+                    "w3_win_rate": s3["win_rate_pct"],
+                    "w3_wins": s3["wins"],
+                    "w3_days": s3["days"],
+                    "w3_dropped": 0,
+                    "w3_pnl_usd": s3["pnl_usd"],
+                    "w4_win_rate": s4["win_rate_pct"],
+                    "w4_wins": s4["wins"],
+                    "w4_days": s4["days"],
+                    "w4_dropped": 0,
+                    "w4_pnl_usd": s4["pnl_usd"],
+                    "tp1_hit_pct": tp1_pct_val,
+                    "tp2_hit_pct": tp2_pct_val,
+                    "avg_confidence_pct": avg_conf_val,
+                    "avg_unique_twins": avg_twins_val,
+                    "pnl_1y_usd": pnl_1y_val,
+                    "composite_score": comp_score,
+                    "target_preview": target_preview,
+                }
+            )
+
+        ensembles_out.sort(
+            key=lambda item: (
+                -item["composite_score"],
+                -item["w3_win_rate"],
+                -item["w4_win_rate"],
+                -item["tp1_hit_pct"],
+                -item["pnl_1y_usd"],
+                -item["avg_confidence_pct"],
+            )
+        )
+        for idx_r, item in enumerate(ensembles_out, start=1):
+            item["rank"] = idx_r
+
+        return {
+            "query_ms": round((time.perf_counter() - t0) * 1000.0, 2),
+            "timeframe": tf,
+            "target_date": t_date,
+            "include_self": bool(include_self),
+            "strict_walk_forward": True,
+            "dropped": 0,
+            "window_keys": list(win_keys),
+            "window_labels": list(win_labels),
+            "evaluated_members_count": len(unique_members),
+            "has_discovery_1": has_disc1,
+            "has_discovery_2": has_disc2,
+            "count": len(ensembles_out),
+            "ensembles": ensembles_out,
         }
 
     @staticmethod
@@ -1537,12 +2614,29 @@ class SmartNarrowingEngine:
             aligned_items.sort(key=lambda x: (x["mag"], x["date"]))
             adverse_items.sort(key=lambda x: (x["mag"], x["date"]))
 
+            effective_aligned = aligned_items
+            if len(effective_aligned) == 0 and len(adverse_items) > 0 and base_price > 0:
+                ref_adv = adverse_items[0]
+                effective_aligned = [
+                    {
+                        "date": ref_adv["date"],
+                        "actual_dir": ref_adv["actual_dir"],
+                        "open_price": ref_adv["open_price"],
+                        "close_price": ref_adv["close_price"],
+                        "price_change": ref_adv["price_change"],
+                        "return_pct": ref_adv["return_pct"],
+                        "proj_close": base_price,
+                        "proj_delta": 0.0,
+                        "mag": 0.0,
+                    }
+                ]
+
             is_down_sig = eff_dir == "DOWN"
-            tp1 = _extract_quantile_target(aligned_items, 0.25, is_down_sig)
-            tp2 = _extract_quantile_target(aligned_items, 0.50, is_down_sig)
-            tp3 = _extract_quantile_target(aligned_items, 0.75, is_down_sig)
-            min_twin = _extract_quantile_target(aligned_items, 0.00, is_down_sig)
-            best_twin = _extract_quantile_target(aligned_items, 1.00, is_down_sig)
+            tp1 = _extract_quantile_target(effective_aligned, 0.25, is_down_sig)
+            tp2 = _extract_quantile_target(effective_aligned, 0.50, is_down_sig)
+            tp3 = _extract_quantile_target(effective_aligned, 0.75, is_down_sig)
+            min_twin = _extract_quantile_target(effective_aligned, 0.00, is_down_sig)
+            best_twin = _extract_quantile_target(effective_aligned, 1.00, is_down_sig)
 
             adverse_bound: Optional[Dict[str, Any]] = None
             if len(adverse_items) > 0:
@@ -1760,9 +2854,11 @@ class SmartNarrowingEngine:
         timeframe: str = "daily",
         live_implied_spot: Optional[float] = None,
         reference_chains: Optional[Sequence[Dict[str, Any]]] = None,
+        ensemble_id: Optional[str] = None,
     ) -> Dict[str, Any]:
         t0 = time.perf_counter()
         tf = _clean_timeframe(timeframe)
+        pq_mtime = parquet_path.stat().st_mtime_ns
         idx_ds = self._get_indexed(profile_id, parquet_path, conn, tbl, timeframe=tf)
         if idx_ds.total_daily == 0:
             raise ValueError("دیتابیس خالی است.")
@@ -1770,26 +2866,50 @@ class SmartNarrowingEngine:
         t_date = idx_ds.resolve_nearest_date(target_date)
         t_pos = idx_ds.date_to_pos[t_date]
 
-        init_pool = idx_ds.walk_forward_pool_mask(t_date, include_today=include_today)
+        is_ens = bool(ensemble_id and str(ensemble_id).strip() in ALL_ENSEMBLE_CHAIN_IDS)
         safe_min = max(1, int(min_samples))
-        resolved_chain = self._resolve_chain_steps(chain_steps)
 
-        ev = self._evaluate_day_narrowing(
-            idx_ds=idx_ds,
-            target_pos=t_pos,
-            initial_pool_mask=init_pool,
-            resolved_chain=resolved_chain,
-            safe_min=safe_min,
-            max_cap=max_cap,
-            order_mode=order_mode,
-            record_trace=True,
-        )
+        if is_ens:
+            ens_spec, compiled_members, empty_slots = self._resolve_ensemble_members(
+                str(ensemble_id).strip(), tf, reference_chains
+            )
+            # Ensembles strictly enforce leak-free Walk-Forward Date < Target / Week_End_Date < Target
+            init_pool = idx_ds.walk_forward_pool_mask(t_date, include_today=False)
+            ev = self._evaluate_ensemble_at_pos(
+                profile_id=profile_id,
+                pq_mtime=pq_mtime,
+                idx_ds=idx_ds,
+                target_pos=t_pos,
+                initial_pool_mask=init_pool,
+                ens_spec=ens_spec,
+                compiled_members=compiled_members,
+                empty_slots=empty_slots,
+                use_cache=True,
+                build_details=True,
+            )
+            method_badge = ens_spec["method_badge"]
+            chain_col_keys: List[str] = []
+        else:
+            init_pool = idx_ds.walk_forward_pool_mask(t_date, include_today=include_today)
+            resolved_chain = self._resolve_chain_steps(chain_steps)
+            ev = self._evaluate_day_narrowing(
+                idx_ds=idx_ds,
+                target_pos=t_pos,
+                initial_pool_mask=init_pool,
+                resolved_chain=resolved_chain,
+                safe_min=safe_min,
+                max_cap=max_cap,
+                order_mode=order_mode,
+                record_trace=True,
+            )
+            chain_col_keys = [sp.col_key for sp, _, _ in resolved_chain]
 
         pool_mask = ev["pool_mask"]
         up_c, dn_c, avg_up, avg_dn, sum_chg, matched_positions = self._decode_pool_stats(idx_ds, pool_mask)
         final_n = up_c + dn_c
         pred_dir = ev["predicted_dir"]
-        win_rate = round(max(up_c, dn_c) / final_n * 100.0, 2) if final_n > 0 else 50.0
+        aligned_c = up_c if pred_dir == "UP" else dn_c
+        win_rate = round(aligned_c / final_n * 100.0, 2) if final_n > 0 else 50.0
 
         actual_dir = idx_ds.actual_dirs[t_pos]
         if actual_dir == "PENDING":
@@ -1816,9 +2936,18 @@ class SmartNarrowingEngine:
         p_dec = 2 if p0_val >= 50.0 else 4
         use_dollar = kalshi_targets["scaling_mode"] == "dollar"
 
-        chain_col_keys = [sp.col_key for sp, _, _ in resolved_chain]
+        overlap_by_pos: Dict[int, Dict[str, Any]] = ev.get("overlap_by_pos") or {}
+        overlap_by_date: Dict[str, Dict[str, Any]] = ev.get("overlap_by_date") or {}
+        if is_ens and overlap_by_date:
+            for tw_item in kalshi_targets.get("twins") or []:
+                ov_meta = overlap_by_date.get(tw_item["date"])
+                if ov_meta:
+                    tw_item["overlap_count"] = ov_meta["overlap_count"]
+                    tw_item["matched_members"] = ov_meta["matched_members"]
+
+        row_cap = 350 if is_ens else 200
         final_rows = []
-        for pos in matched_positions[:200]:
+        for pos in matched_positions[:row_cap]:
             r_sum = idx_ds.format_row_summary(pos, compact=True, extra_keys=chain_col_keys)
             ret_v = r_sum["return_pct"]
             chg_v = r_sum["price_change"]
@@ -1827,6 +2956,12 @@ class SmartNarrowingEngine:
             r_sum["projected_close_pct"] = proj_pct
             r_sum["projected_close_dollar"] = proj_usd
             r_sum["projected_close"] = proj_usd if use_dollar else proj_pct
+            if is_ens:
+                ov_info = overlap_by_pos.get(pos)
+                if ov_info:
+                    r_sum["overlap_count"] = ov_info["overlap_count"]
+                    r_sum["total_member_overlap_count"] = ov_info["total_member_overlap_count"]
+                    r_sum["matched_members"] = ov_info["matched_members"]
             final_rows.append(r_sum)
 
         consensus = (
@@ -1841,11 +2976,16 @@ class SmartNarrowingEngine:
             else None
         )
 
-        return {
+        out_payload: Dict[str, Any] = {
             "query_ms": round((time.perf_counter() - t0) * 1000.0, 2),
             "timeframe": tf,
             "target_date": t_date,
-            "include_today": include_today,
+            "include_today": False if is_ens else include_today,
+            "is_ensemble": is_ens,
+            "chain_id": str(ensemble_id).strip() if is_ens else None,
+            "pool_mode": ev["ensemble_meta"]["pool_mode"] if is_ens else None,
+            "ensemble": ev.get("ensemble_meta") if is_ens else None,
+            "matched_row_orders": [idx_ds.row_orders[p] for p in matched_positions] if is_ens else None,
             "min_samples": safe_min,
             "max_cap": max_cap,
             "order_mode": order_mode,
@@ -1867,6 +3007,7 @@ class SmartNarrowingEngine:
             "kalshi_targets": kalshi_targets,
             "formula_consensus": consensus,
         }
+        return out_payload
 
     # ---- Helper: Compile a single Manual/Excel AutoFilter rule into a bitmask ----
     def _compile_single_manual_filter_mask(
@@ -2369,9 +3510,12 @@ class SmartNarrowingEngine:
         end_date: Optional[str] = None,
         scaling_mode: str = "pct",
         timeframe: str = "daily",
+        ensemble_id: Optional[str] = None,
+        reference_chains: Optional[Sequence[Dict[str, Any]]] = None,
     ) -> Dict[str, Any]:
         t0 = time.perf_counter()
         tf = _clean_timeframe(timeframe)
+        pq_mtime = parquet_path.stat().st_mtime_ns
         idx_ds = self._get_indexed(profile_id, parquet_path, conn, tbl, timeframe=tf)
         if not idx_ds.settled_dates:
             return {"timeframe": tf, "weeks": [], "monthly_breakdown": [], "summary": {}, "query_ms": 0.0}
@@ -2400,7 +3544,17 @@ class SmartNarrowingEngine:
             start_monday, _ = _iso_week_monday(raw_start)
 
         end_iso = (end_date or "").strip()
-        resolved_chain = self._resolve_chain_steps(chain_steps)
+        is_ens = bool(ensemble_id and str(ensemble_id).strip() in ALL_ENSEMBLE_CHAIN_IDS)
+        ens_spec: Optional[Dict[str, Any]] = None
+        compiled_members: List[Dict[str, Any]] = []
+        empty_slots: List[str] = []
+        if is_ens:
+            ens_spec, compiled_members, empty_slots = self._resolve_ensemble_members(
+                str(ensemble_id).strip(), tf, reference_chains
+            )
+            resolved_chain: List[Tuple[ColumnSpec, str, float]] = []
+        else:
+            resolved_chain = self._resolve_chain_steps(chain_steps)
         safe_min = max(1, int(min_samples))
 
         eval_positions: List[int] = []
@@ -2435,22 +3589,37 @@ class SmartNarrowingEngine:
         for pos in eval_positions:
             d_iso = idx_ds.dates[pos]
             init_pool = idx_ds.walk_forward_pool_mask(d_iso, include_today=False)
-            ev = self._evaluate_day_narrowing(
-                idx_ds=idx_ds,
-                target_pos=pos,
-                initial_pool_mask=init_pool,
-                resolved_chain=resolved_chain,
-                safe_min=safe_min,
-                max_cap=max_cap,
-                order_mode=order_mode,
-                record_trace=False,
-            )
+            if is_ens and ens_spec is not None:
+                ev = self._evaluate_ensemble_at_pos(
+                    profile_id=profile_id,
+                    pq_mtime=pq_mtime,
+                    idx_ds=idx_ds,
+                    target_pos=pos,
+                    initial_pool_mask=init_pool,
+                    ens_spec=ens_spec,
+                    compiled_members=compiled_members,
+                    empty_slots=empty_slots,
+                    use_cache=True,
+                    build_details=False,
+                )
+            else:
+                ev = self._evaluate_day_narrowing(
+                    idx_ds=idx_ds,
+                    target_pos=pos,
+                    initial_pool_mask=init_pool,
+                    resolved_chain=resolved_chain,
+                    safe_min=safe_min,
+                    max_cap=max_cap,
+                    order_mode=order_mode,
+                    record_trace=False,
+                )
 
             up_c = ev["up_count"]
             dn_c = ev["down_count"]
             final_n = ev["final_count"]
             pred_dir = ev["predicted_dir"]
-            conf_pct = round(max(up_c, dn_c) / final_n * 100.0, 1) if final_n > 0 else 50.0
+            aligned_c = up_c if pred_dir == "UP" else dn_c
+            conf_pct = round(aligned_c / final_n * 100.0, 1) if final_n > 0 else 50.0
             act_dir = idx_ds.actual_dirs[pos]
             pchg = float(idx_ds.num_by_col[91][pos] or 0.0)
             day_pnl = 0.0

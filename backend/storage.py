@@ -529,6 +529,7 @@ class StorageManager:
         from .smart_narrowing import (
             ALL_BUILTIN_CHAIN_IDS,
             ALL_DISCOVERY_SLOT_IDS,
+            ALL_ENSEMBLE_CHAIN_IDS,
             DEFAULT_PRIORITY_CHAINS,
             DEFAULT_WEEKLY_PRIORITY_CHAINS,
             DISCOVERY_SLOT_SPECS,
@@ -544,8 +545,8 @@ class StorageManager:
         for ch in raw_chains or []:
             c_copy = copy.deepcopy(ch)
             cid = str(c_copy.get("id") or "").strip()
-            if not cid or cid in ALL_BUILTIN_CHAIN_IDS:
-                # Built-ins are always restored verbatim from DEFAULT_*_PRIORITY_CHAINS so they stay 100% locked
+            if not cid or cid in ALL_BUILTIN_CHAIN_IDS or cid in ALL_ENSEMBLE_CHAIN_IDS or c_copy.get("is_ensemble"):
+                # Built-ins and virtual ensembles are never stored as custom chains in priority_chains.json
                 continue
             if cid in ALL_DISCOVERY_SLOT_IDS:
                 tf_key, slot_num, _, badge_code = ALL_DISCOVERY_SLOT_IDS[cid]
@@ -599,14 +600,17 @@ class StorageManager:
         return daily_out + weekly_out
 
     def load_chains_state(self, timeframe: str = "daily") -> Dict[str, Any]:
+        from .smart_narrowing import build_virtual_ensemble_chains
+
         self.ensure_initialized()
         tf = "weekly" if str(timeframe or "daily").strip().lower() == "weekly" else "daily"
         with open(self.chains_file, "r", encoding="utf-8") as f:
             state = json.load(f)
 
-        all_chains = self._normalize_and_order_chains(state.get("chains") or [])
-        daily_chains = [c for c in all_chains if c["timeframe"] == "daily"]
-        weekly_chains = [c for c in all_chains if c["timeframe"] == "weekly"]
+        persisted_chains = self._normalize_and_order_chains(state.get("chains") or [])
+        daily_chains = [c for c in persisted_chains if c["timeframe"] == "daily"] + build_virtual_ensemble_chains("daily")
+        weekly_chains = [c for c in persisted_chains if c["timeframe"] == "weekly"] + build_virtual_ensemble_chains("weekly")
+        all_chains = daily_chains + weekly_chains
 
         daily_active_id = str(state.get("active_chain_id") or daily_chains[0]["id"])
         daily_active = next((c for c in daily_chains if c["id"] == daily_active_id), daily_chains[0])
@@ -643,8 +647,10 @@ class StorageManager:
         from .smart_narrowing import (
             ALL_BUILTIN_CHAIN_IDS,
             ALL_DISCOVERY_SLOT_IDS,
+            ALL_ENSEMBLE_CHAIN_IDS,
             DEFAULT_PRIORITY_CHAINS,
             DEFAULT_WEEKLY_PRIORITY_CHAINS,
+            ENSEMBLE_SPECS_BY_ID,
             PRIORITY_CHAINS_SCHEMA_VERSION,
             build_discovery_slot_title,
             build_empty_discovery_slot,
@@ -657,7 +663,7 @@ class StorageManager:
         weekly_active_id = full_state["active_weekly_chain_id"]
 
         if reset_defaults:
-            other_tf_chains = [c for c in all_chains if c.get("timeframe") != tf]
+            other_tf_chains = [c for c in all_chains if c.get("timeframe") != tf and not c.get("is_ensemble")]
             normalized = self._normalize_and_order_chains(other_tf_chains)
             if tf == "weekly":
                 weekly_active_id = DEFAULT_WEEKLY_PRIORITY_CHAINS[0]["id"]
@@ -676,8 +682,8 @@ class StorageManager:
 
         if delete_chain_id:
             del_id = str(delete_chain_id).strip()
-            if del_id in ALL_BUILTIN_CHAIN_IDS:
-                raise ValueError("فرمول‌های پایه پیش‌فرض قفل هستند و قابل حذف نمی‌باشند.")
+            if del_id in ALL_BUILTIN_CHAIN_IDS or del_id in ALL_ENSEMBLE_CHAIN_IDS:
+                raise ValueError("فرمول‌های پایه و توافقی قفل هستند و قابل حذف نمی‌باشند.")
 
             if del_id in ALL_DISCOVERY_SLOT_IDS:
                 slot_tf, _, _, _ = ALL_DISCOVERY_SLOT_IDS[del_id]
@@ -692,18 +698,22 @@ class StorageManager:
                 eff_tf = slot_tf
             else:
                 target_del = next((c for c in all_chains if c["id"] == del_id), None)
-                if target_del and target_del.get("locked_builtin"):
-                    raise ValueError("فرمول پایه قفل است و قابل حذف نمی‌باشد.")
+                if target_del and (target_del.get("locked_builtin") or target_del.get("is_ensemble")):
+                    raise ValueError("فرمول قفل‌شده قابل حذف نمی‌باشد.")
                 eff_tf = str(target_del.get("timeframe") if target_del else tf).lower()
                 all_chains = [c for c in all_chains if c["id"] != del_id]
 
             normalized = self._normalize_and_order_chains(all_chains)
-            rem_daily = [c for c in normalized if c.get("timeframe") == "daily"]
-            rem_weekly = [c for c in normalized if c.get("timeframe") == "weekly"]
-            if not any(c["id"] == daily_active_id for c in rem_daily) and rem_daily:
-                daily_active_id = rem_daily[0]["id"]
-            if not any(c["id"] == weekly_active_id for c in rem_weekly) and rem_weekly:
-                weekly_active_id = rem_weekly[0]["id"]
+            rem_daily_ids = {c["id"] for c in normalized if c.get("timeframe") == "daily"} | {
+                eid for eid, esp in ENSEMBLE_SPECS_BY_ID.items() if esp["timeframe"] == "daily"
+            }
+            rem_weekly_ids = {c["id"] for c in normalized if c.get("timeframe") == "weekly"} | {
+                eid for eid, esp in ENSEMBLE_SPECS_BY_ID.items() if esp["timeframe"] == "weekly"
+            }
+            if daily_active_id not in rem_daily_ids:
+                daily_active_id = DEFAULT_PRIORITY_CHAINS[0]["id"]
+            if weekly_active_id not in rem_weekly_ids:
+                weekly_active_id = DEFAULT_WEEKLY_PRIORITY_CHAINS[0]["id"]
 
             self._write_json_atomic(
                 self.chains_file,
@@ -741,10 +751,10 @@ class StorageManager:
             )
             return self.load_chains_state(timeframe=eff_tf)
 
-        # Strict lock guard: built-in base formulas can NEVER be overwritten!
-        if chain_id and chain_id in ALL_BUILTIN_CHAIN_IDS:
+        # Strict lock guard: built-in base formulas & virtual ensembles can NEVER be overwritten!
+        if chain_id and (chain_id in ALL_BUILTIN_CHAIN_IDS or chain_id in ALL_ENSEMBLE_CHAIN_IDS):
             raise ValueError(
-                "فرمول‌های پایه پیش‌فرض قفل هستند و قابل بازنویسی نمی‌باشند؛ تغییرات را در «فرمول کشف ۱»، «فرمول کشف ۲» یا «فرمول جدید» ذخیره کنید."
+                "فرمول‌های پایه و توافقی قفل هستند و قابل بازنویسی نمی‌باشند؛ تغییرات را در «فرمول کشف ۱»، «فرمول کشف ۲» یا «فرمول جدید» ذخیره کنید."
             )
 
         # Saving into permanent Discovery Slot 1 or Discovery Slot 2

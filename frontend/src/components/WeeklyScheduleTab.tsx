@@ -77,13 +77,14 @@ export const WeeklyScheduleTab: React.FC<Props> = ({
     try {
       const res = await api.runAutoNarrowing({
         profile_id: profileId,
+        chain_id: activeChain?.id,
         timeframe,
         target_date: dateStr,
         include_today: false,
         min_samples: minSamples,
         max_cap: activeChain?.max_cap ?? null,
         order_mode: activeChain?.order_mode || 'priority',
-        steps: activeChain?.steps,
+        steps: activeChain?.is_ensemble ? undefined : activeChain?.steps,
         method_badge: activeChain?.method_badge,
         scaling_mode: scalingMode,
         strike_step: strikeStep,
@@ -396,6 +397,7 @@ export const WeeklyScheduleTab: React.FC<Props> = ({
                                 kalshi={detail.kalshi_targets}
                                 profileId={data?.profile_id}
                                 timeframe={timeframe}
+                                chainId={activeChain?.id}
                                 onSwitchTimeframe={onSwitchTimeframe}
                                 sourceMode="auto"
                                 scalingMode={scalingMode}
@@ -406,26 +408,41 @@ export const WeeklyScheduleTab: React.FC<Props> = ({
                                 titlePrefix={isWeekly ? `هفته ${d.date}` : `روز ${d.date}`}
                               />
 
-                              {/* Step pills summary */}
+                              {/* Step pills or Ensemble member vote pills summary */}
                               <div className="flex flex-wrap items-center gap-1.5 text-[11px]">
                                 <span className="font-extrabold text-slate-800">
-                                  مسیر پله‌به‌پله اکسل ({d.date}):
+                                  {detail.is_ensemble
+                                    ? `آرای اعضای فرمول توافقی (${d.date}):`
+                                    : `مسیر پله‌به‌پله اکسل (${d.date}):`}
                                 </span>
-                                {detail.steps.map((s) => (
-                                  <span
-                                    key={s.step}
-                                    dir="ltr"
-                                    className={`px-2 py-0.5 rounded border font-mono ${
-                                      s.status === 'APPLIED'
-                                        ? 'bg-emerald-50 border-emerald-300 text-emerald-900 font-bold'
-                                        : 'bg-white border-slate-200 text-slate-400 line-through'
-                                    }`}
-                                    title={s.status_label}
-                                  >
-                                    #{s.step} {s.excel_letter}:{s.name}={s.applied_value} (
-                                    {s.before_count}➔{s.after_count})
-                                  </span>
-                                ))}
+                                {detail.is_ensemble && detail.ensemble
+                                  ? detail.ensemble.members.map((m) => (
+                                      <span
+                                        key={m.chain_id}
+                                        className={`px-2 py-0.5 rounded border font-bold ${
+                                          m.pool_status === 'INCLUDED'
+                                            ? 'bg-emerald-50 border-emerald-300 text-emerald-900'
+                                            : 'bg-slate-100 border-slate-200 text-slate-500'
+                                        }`}
+                                      >
+                                        {m.short_label}: {m.predicted_dir} ({m.confidence_pct}% · N={m.final_count})
+                                      </span>
+                                    ))
+                                  : detail.steps.map((s) => (
+                                      <span
+                                        key={s.step}
+                                        dir="ltr"
+                                        className={`px-2 py-0.5 rounded border font-mono ${
+                                          s.status === 'APPLIED'
+                                            ? 'bg-emerald-50 border-emerald-300 text-emerald-900 font-bold'
+                                            : 'bg-white border-slate-200 text-slate-400 line-through'
+                                        }`}
+                                        title={s.status_label}
+                                      >
+                                        #{s.step} {s.excel_letter}:{s.name}={s.applied_value} (
+                                        {s.before_count}➔{s.after_count})
+                                      </span>
+                                    ))}
                                 {detail.tie_broken_by && (
                                   <span className="px-2 py-0.5 rounded bg-amber-100 border border-amber-300 text-amber-950 font-bold">
                                     {detail.tie_broken_by}

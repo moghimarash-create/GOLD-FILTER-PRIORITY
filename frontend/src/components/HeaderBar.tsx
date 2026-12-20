@@ -34,6 +34,9 @@ interface Props {
   authEnabled?: boolean;
   onLogout?: () => void;
   isLoggingOut?: boolean;
+  autoPilotEnabled?: boolean;
+  autoPilotMode?: 'DRY_RUN' | 'LIVE';
+  openReportsCount?: number;
 }
 
 const PriorityFunnelLogo: React.FC = () => (
@@ -62,6 +65,9 @@ export const HeaderBar: React.FC<Props> = ({
   authEnabled = false,
   onLogout,
   isLoggingOut = false,
+  autoPilotEnabled = false,
+  autoPilotMode = 'DRY_RUN',
+  openReportsCount = 0,
 }) => {
   const fileRef = useRef<HTMLInputElement | null>(null);
   const { allExpanded, toggleAllBoxes } = useCollapsibleGlobal();
@@ -205,6 +211,42 @@ export const HeaderBar: React.FC<Props> = ({
             <span>
               {isWeekly ? 'بهینه‌ساز ۹۴ ستون هفتگی' : 'بهینه‌ساز اولویت ۹۴ ستون'}
             </span>
+          </button>
+
+          <button
+            id="tab-daily-report-btn"
+            data-testid="tab-daily-report-btn"
+            type="button"
+            onClick={() => onChangeTab('daily_report')}
+            className={tabClass('daily_report')}
+          >
+            <span>📋 گزارش روزانه</span>
+            {autoPilotEnabled && (
+              <span
+                data-testid="header-autopilot-active-badge"
+                className={`px-1.5 py-0.5 rounded text-[10px] font-extrabold leading-none ${
+                  activeTab === 'daily_report'
+                    ? 'bg-white/20 text-white border border-white/30'
+                    : autoPilotMode === 'LIVE'
+                    ? 'bg-rose-100 text-rose-800 border border-rose-300'
+                    : 'bg-emerald-100 text-emerald-800 border border-emerald-300'
+                }`}
+              >
+                🤖 فعال
+              </span>
+            )}
+            {openReportsCount > 0 && (
+              <span
+                data-testid="header-open-reports-badge"
+                className={`px-1.5 py-0.5 rounded text-[10px] font-mono font-extrabold leading-none ltr-num ${
+                  activeTab === 'daily_report'
+                    ? 'bg-amber-300 text-slate-950'
+                    : 'bg-amber-100 text-amber-900 border border-amber-300'
+                }`}
+              >
+                {openReportsCount} باز
+              </span>
+            )}
           </button>
 
           <div className="h-5 w-px bg-slate-200 mx-1 hidden md:block" />

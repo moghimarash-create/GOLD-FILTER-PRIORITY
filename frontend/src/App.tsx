@@ -3,6 +3,7 @@ import { X } from 'lucide-react';
 import { api } from './api';
 import { AutoRunTab } from './components/AutoRunTab';
 import { CollapsibleProvider } from './components/CollapsibleBox';
+import { DailyReportTab } from './components/DailyReportTab';
 import { HeaderBar } from './components/HeaderBar';
 import { ManualDayTab } from './components/ManualDayTab';
 import { PriorityFormulaPanel } from './components/PriorityFormulaPanel';
@@ -12,6 +13,7 @@ import { StickyTargetNavBar } from './components/StickyTargetNavBar';
 import { WeeklyScheduleTab } from './components/WeeklyScheduleTab';
 import {
   ActiveTab,
+  AutoPilotExecutionMode,
   AutoRunResponse,
   ChainStep,
   ColumnDefaultTolerance,
@@ -85,13 +87,22 @@ export const App: React.FC = () => {
   const [includePending52, setIncludePending52] = useState<boolean>(true);
   const [weeklyData, setWeeklyData] = useState<WeeklyScheduleResponse | null>(null);
 
-  // Sync / Upload / Settings / Auth Lock states
+  // Sync / Upload / Settings / Auth Lock / AutoPilot Header Badge states
   const [isSyncing, setIsSyncing] = useState(false);
   const [isUploading, setIsUploading] = useState(false);
   const [isDownloading, setIsDownloading] = useState(false);
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [authEnabled, setAuthEnabled] = useState(false);
   const [isLoggingOut, setIsLoggingOut] = useState(false);
+  const [autoPilotBadge, setAutoPilotBadge] = useState<{
+    enabled: boolean;
+    executionMode: AutoPilotExecutionMode;
+    openPositionsCount: number;
+  }>({
+    enabled: false,
+    executionMode: 'DRY_RUN',
+    openPositionsCount: 0,
+  });
   const [toast, setToast] = useState<{ msg: string; isError: boolean } | null>(null);
 
   const notify = useCallback((msg: string, isError = false) => {
@@ -99,6 +110,19 @@ export const App: React.FC = () => {
     setTimeout(() => {
       setToast((prev) => (prev?.msg === msg ? null : prev));
     }, 5000);
+  }, []);
+
+  const refreshAutoPilotBadge = useCallback(async () => {
+    try {
+      const st = await api.getAutoPilotStatus();
+      setAutoPilotBadge({
+        enabled: Boolean(st.config?.enabled),
+        executionMode: st.config?.execution_mode || 'DRY_RUN',
+        openPositionsCount: Number(st.open_positions_count || 0),
+      });
+    } catch {
+      // Non-fatal badge poll
+    }
   }, []);
 
   const handleSelectTargetDate = useCallback((nextDate: string) => {
@@ -171,14 +195,22 @@ export const App: React.FC = () => {
 
   const loadInitial = useCallback(async () => {
     try {
-      const [schemaRes, profRes, dailyChainRes, weeklyChainRes, authRes] = await Promise.all([
+      const [schemaRes, profRes, dailyChainRes, weeklyChainRes, authRes, apRes] = await Promise.all([
         api.getSchema(),
         api.getProfiles(),
         api.getPriorityChains('daily'),
         api.getPriorityChains('weekly'),
         api.getAuthStatus().catch(() => ({ auth_enabled: false, authenticated: true })),
+        api.getAutoPilotStatus().catch(() => null),
       ]);
       setAuthEnabled(Boolean(authRes.auth_enabled));
+      if (apRes) {
+        setAutoPilotBadge({
+          enabled: Boolean(apRes.config?.enabled),
+          executionMode: apRes.config?.execution_mode || 'DRY_RUN',
+          openPositionsCount: Number(apRes.open_positions_count || 0),
+        });
+      }
       setAllColumns(schemaRes.columns);
       setProfiles(profRes.profiles);
       setActiveProfileId(profRes.active_profile_id);
@@ -213,6 +245,12 @@ export const App: React.FC = () => {
   useEffect(() => {
     loadInitial();
   }, [loadInitial]);
+
+  useEffect(() => {
+    refreshAutoPilotBadge();
+    const timer = window.setInterval(refreshAutoPilotBadge, 30000);
+    return () => window.clearInterval(timer);
+  }, [activeTab, refreshAutoPilotBadge]);
 
   const activeChain = chains.find((c) => c.id === activeChainId) || chains[0] || null;
 
@@ -613,6 +651,9 @@ export const App: React.FC = () => {
           authEnabled={authEnabled}
           onLogout={handleLogout}
           isLoggingOut={isLoggingOut}
+          autoPilotEnabled={autoPilotBadge.enabled}
+          autoPilotMode={autoPilotBadge.executionMode}
+          openReportsCount={autoPilotBadge.openPositionsCount}
         />
 
         <main className="flex-1 max-w-[1640px] mx-auto w-full px-4 py-3 flex flex-col gap-3">
@@ -750,6 +791,20 @@ export const App: React.FC = () => {
               activeChain={activeChain}
               chains={chains}
               onSaveChain={handleSaveChain}
+              onNotify={notify}
+            />
+          )}
+
+          {activeTab === 'daily_report' && (
+            <DailyReportTab
+              dailyChains={chainsByTf.daily}
+              weeklyChains={chainsByTf.weekly}
+              onAutoPilotStateChange={setAutoPilotBadge}
+              onJumpToTargetDate={(tf, dt) => {
+                handleSwitchTimeframe(tf, dt).then(() => {
+                  setActiveTab('auto');
+                });
+              }}
               onNotify={notify}
             />
           )}

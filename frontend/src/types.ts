@@ -1,4 +1,4 @@
-export type ActiveTab = 'manual' | 'auto' | 'weekly' | 'optimizer';
+export type ActiveTab = 'manual' | 'auto' | 'weekly' | 'optimizer' | 'daily_report';
 export type TimeframeMode = 'daily' | 'weekly';
 
 export interface ColumnSchemaItem {
@@ -1238,4 +1238,232 @@ export interface KalshiOrderbookResponse {
   total_yes_bid_depth: number;
   total_no_bid_depth: number;
 }
+
+// ---- Autonomous Background AutoPilot & Tab 5 Daily Position Reports Types ----
+export type AutoPilotExecutionMode = 'DRY_RUN' | 'LIVE';
+export type AutoPilotMinConsensus = 'ANY' | 'CAUTIOUS' | 'STRONG' | 'FULL';
+
+export interface AutoPilotConfig {
+  enabled: boolean;
+  execution_mode: AutoPilotExecutionMode;
+  daily_enabled: boolean;
+  weekly_enabled: boolean;
+  daily_chain_id: string;
+  weekly_chain_id: string;
+  entry_window_start_et: string;
+  entry_window_cutoff_et: string;
+  poll_interval_sec: number;
+  min_consensus_level: AutoPilotMinConsensus;
+  min_net_edge_cents: number;
+  max_budget_usd: number;
+  consensus_sizing_enabled: boolean;
+  auto_tp_enabled: boolean;
+  auto_sync_sheets: boolean;
+}
+
+export interface AutoPilotEventLog {
+  timestamp_utc: string;
+  timestamp_et: string;
+  level: 'INFO' | 'WARN' | 'ERROR' | 'SUCCESS' | string;
+  timeframe?: string | null;
+  target_date?: string | null;
+  event_ticker?: string | null;
+  message: string;
+}
+
+export interface AutoPilotStatusResponse {
+  ok: boolean;
+  config: AutoPilotConfig;
+  scheduler_running: boolean;
+  kalshi_connected: boolean;
+  now_utc: string;
+  now_et: string;
+  now_et_hm: string;
+  today_et_date: string;
+  in_entry_window: boolean;
+  last_check_utc: string | null;
+  last_check_et: string | null;
+  today_cycle_state:
+    | 'DISABLED'
+    | 'POSITION_ENTERED'
+    | 'WAITING_FOR_EDGE'
+    | 'SKIPPED_BY_GATE'
+    | 'SCANNING_WINDOW'
+    | 'WAITING_FOR_WINDOW'
+    | string;
+  today_cycle_label_fa: string;
+  open_positions_count: number;
+  total_reports_count: number;
+  last_cycle_summary: Record<string, unknown> | null;
+  recent_events: AutoPilotEventLog[];
+}
+
+export type DailyReportStatus =
+  | 'OPEN'
+  | 'TP_HIT'
+  | 'SETTLED_WIN'
+  | 'SETTLED_LOSS'
+  | 'WAITING_FOR_EDGE'
+  | 'SKIPPED_LOW_CONSENSUS'
+  | 'SKIPPED_NO_EDGE';
+
+export interface DailyReportTargetLevel {
+  price: number;
+  delta: number;
+  pct: number;
+  ref_date?: string | null;
+  adverse_count?: number;
+  is_pure_fallback?: boolean;
+}
+
+export interface DailyReportMemberVote {
+  chain_id: string;
+  short_label: string;
+  name: string;
+  predicted_dir: 'UP' | 'DOWN' | string;
+  confidence_pct: number;
+  up_count: number;
+  down_count: number;
+  final_count: number;
+  is_aligned: boolean;
+  pool_status: string;
+}
+
+export interface DailyReportBestCandidate {
+  ticker: string;
+  strike_display: string;
+  side: 'YES' | 'NO';
+  ask_cents: number | null;
+  fair_cents: number;
+  net_edge_cents: number;
+  win_twins: number;
+  total_twins: number;
+}
+
+export interface DailyReportLeg {
+  role: string;
+  role_label: string;
+  weight_pct: number;
+  order_id: string;
+  auto_tp_order_id?: string | null;
+  ticker: string;
+  strike_display: string;
+  strike_type: string;
+  floor_strike: number | null;
+  cap_strike: number | null;
+  side: 'YES' | 'NO';
+  raw_contracts: number;
+  contracts: number;
+  entry_price_cents: number;
+  fair_cents: number;
+  win_twins: number;
+  total_twins: number;
+  net_edge_cents: number;
+  raw_quarter_kelly_pct: number;
+  adjusted_quarter_kelly_pct: number;
+  fee_dollars: number;
+  total_cost_usd: number;
+  max_payout_usd: number;
+  auto_tp_cents: number | null;
+  current_bid_cents: number | null;
+  exit_price_cents: number | null;
+  exit_fee_usd: number;
+  payout_usd: number | null;
+  unrealized_pnl_usd: number;
+  realized_pnl_usd: number | null;
+  leg_status: 'OPEN' | 'RESTING' | 'TP_HIT' | 'SETTLED_WIN' | 'SETTLED_LOSS' | 'CANCELED' | string;
+  settlement_gold_price: number | null;
+  exited_at: string | null;
+}
+
+export interface DailyPositionReport {
+  report_id: string;
+  idempotency_key: string;
+  is_locked_final: boolean;
+  created_at_utc: string;
+  created_at_et: string;
+  updated_at_utc: string;
+  updated_at_et: string;
+  closed_at_utc: string | null;
+  closed_at_et: string | null;
+  source: 'AUTOPILOT' | 'MANUAL' | string;
+  trigger_source?: string;
+  execution_mode: AutoPilotExecutionMode;
+  profile_id: string;
+  timeframe: TimeframeMode;
+  target_date: string;
+  event_ticker: string;
+  series_ticker: string;
+  configured_chain_id: string;
+  auto_top1_meta?: {
+    selected_chain_id: string;
+    selected_name?: string;
+    composite_score?: number;
+    w3_win_rate?: number;
+    tp1_hit_pct?: number;
+  } | null;
+  chain_id: string;
+  chain_name: string;
+  is_ensemble: boolean;
+  predicted_dir: 'UP' | 'DOWN';
+  recommended_side: 'YES' | 'NO';
+  unique_twins_count: number;
+  up_twins: number;
+  down_twins: number;
+  confidence_pct: number;
+  base_price: number;
+  base_price_source: string;
+  implied_spot_price: number | null;
+  tp1: DailyReportTargetLevel | null;
+  tp2: DailyReportTargetLevel | null;
+  tp3: DailyReportTargetLevel | null;
+  adverse_bound: DailyReportTargetLevel | null;
+  consensus_sizing: ConsensusSizingMeta;
+  member_votes: DailyReportMemberVote[];
+  best_candidate_snapshot: DailyReportBestCandidate | null;
+  legs: DailyReportLeg[];
+  total_contracts: number;
+  total_cost_usd: number;
+  total_fee_usd: number;
+  open_exposure_usd: number;
+  unrealized_pnl_usd: number;
+  realized_pnl_usd: number | null;
+  net_pnl_usd: number;
+  roi_pct: number | null;
+  status: DailyReportStatus | string;
+  status_label_fa: string;
+  exit_reason_fa: string;
+  settlement_gold_price: number | null;
+  decision_log: string[];
+}
+
+export interface DailyReportsKpiSummary {
+  total_reports: number;
+  executed_positions_count: number;
+  open_count: number;
+  waiting_count: number;
+  tp_hit_count: number;
+  settled_count: number;
+  settled_win_count: number;
+  settled_loss_count: number;
+  skipped_count: number;
+  closed_count: number;
+  win_count: number;
+  loss_count: number;
+  win_rate_pct: number;
+  total_fees_usd: number;
+  total_invested_usd: number;
+  open_exposure_usd: number;
+  unrealized_pnl_usd: number;
+  realized_pnl_usd: number;
+  net_total_pnl_usd: number;
+}
+
+export interface DailyReportsResponse {
+  ok: boolean;
+  total_matching: number;
+  kpi_summary: DailyReportsKpiSummary;
+  reports: DailyPositionReport[];
+}
+
 

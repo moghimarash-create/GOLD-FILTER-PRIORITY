@@ -1,9 +1,12 @@
 import {
   AutoFilterFacetResponse,
+  AutoPilotConfig,
+  AutoPilotStatusResponse,
   AutoRunResponse,
   ChainStep,
   ColumnDefaultTolerance,
   ColumnSchemaItem,
+  DailyReportsResponse,
   DatasetAudit,
   DatasetProfile,
   EnsembleLeaderboardResponse,
@@ -474,6 +477,98 @@ export const api = {
     return requestJson(`/api/kalshi/order/${encodeURIComponent(order_id)}${qs}`, {
       method: 'DELETE',
     });
+  },
+
+  // ---- Autonomous Background AutoPilot & Tab 5 Daily Position Reports API ----
+  getAutoPilotStatus(): Promise<AutoPilotStatusResponse> {
+    return requestJson('/api/autopilot/status');
+  },
+
+  saveAutoPilotConfig(payload: Partial<AutoPilotConfig>): Promise<{
+    ok: boolean;
+    config: AutoPilotConfig;
+    status: AutoPilotStatusResponse;
+    message: string;
+  }> {
+    return requestJson('/api/autopilot/config', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    });
+  },
+
+  runAutoPilotNow(payload?: {
+    ignore_time_window?: boolean;
+    reset_day_lock?: boolean;
+  }): Promise<{
+    ok: boolean;
+    cycle: Record<string, unknown>;
+    status: AutoPilotStatusResponse;
+  }> {
+    return requestJson('/api/autopilot/run-now', {
+      method: 'POST',
+      body: JSON.stringify(payload ?? { ignore_time_window: true, reset_day_lock: false }),
+    });
+  },
+
+  getDailyReports(params?: {
+    timeframe?: string;
+    mode?: string;
+    status?: string;
+    source?: string;
+    limit?: number;
+  }): Promise<DailyReportsResponse> {
+    const qs = new URLSearchParams();
+    if (params?.timeframe) qs.set('timeframe', params.timeframe);
+    if (params?.mode) qs.set('mode', params.mode);
+    if (params?.status) qs.set('status', params.status);
+    if (params?.source) qs.set('source', params.source);
+    if (params?.limit !== undefined) qs.set('limit', String(params.limit));
+    const qStr = qs.toString();
+    return requestJson(`/api/reports/daily${qStr ? `?${qStr}` : ''}`);
+  },
+
+  reconcileDailyReports(): Promise<
+    DailyReportsResponse & {
+      reconcile: {
+        checked_open_reports: number;
+        updated_reports: number;
+        closed_now: number;
+      };
+      message: string;
+    }
+  > {
+    return requestJson('/api/reports/reconcile', {
+      method: 'POST',
+    });
+  },
+
+  async downloadDailyReportsXlsx(params?: {
+    timeframe?: string;
+    mode?: string;
+    status?: string;
+    source?: string;
+  }): Promise<void> {
+    const qs = new URLSearchParams();
+    if (params?.timeframe) qs.set('timeframe', params.timeframe);
+    if (params?.mode) qs.set('mode', params.mode);
+    if (params?.status) qs.set('status', params.status);
+    if (params?.source) qs.set('source', params.source);
+    const qStr = qs.toString();
+    const res = await fetch(`/api/reports/export.xlsx${qStr ? `?${qStr}` : ''}`);
+    if (!res.ok) {
+      const err = await res.json().catch(() => ({ detail: 'خطا در تولید اکسل گزارش روزانه' }));
+      throw new Error(err.detail || 'خطا در دانلود اکسل گزارش روزانه');
+    }
+    const blob = await res.blob();
+    const url = window.URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    const todayStr = new Date().toISOString().slice(0, 10).replace(/-/g, '');
+    a.download = `GOLD_DAILY_POSITION_REPORTS_${todayStr}.xlsx`;
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    window.URL.revokeObjectURL(url);
   },
 };
 

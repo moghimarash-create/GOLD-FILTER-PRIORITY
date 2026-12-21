@@ -1298,6 +1298,37 @@ export interface AutoPilotConfig {
   auto_tp_enabled: boolean;
   runner_tp_cents?: number | null;
   auto_sync_sheets: boolean;
+  anchor_two_tranche_enabled?: boolean;
+  tranche1_weight?: number;
+  anti_chase_max_atr?: number;
+  gift_boost_atr?: number;
+  phase2_anchor_migrated?: boolean;
+}
+
+export interface AutoPilotPhase2Telemetry {
+  enabled: boolean;
+  target_date: string;
+  event_ticker?: string | null;
+  anchor_price_p0: number | null;
+  anchor_source?: string | null;
+  spot_price_now?: number | null;
+  atr_14d: number;
+  favorable_move_atr: number | null;
+  predicted_dir?: 'UP' | 'DOWN' | string | null;
+  tranche_stage: 'NO_POSITION' | 'TRANCHE_1_OPEN' | 'CYCLE_COMPLETE' | string;
+  tranche1_weight: number;
+  tranche2_weight: number;
+  tranche1_label: string;
+  tranche1_status: string;
+  tranche1_cost_usd: number;
+  tranche2_label: string;
+  tranche2_status: string;
+  tranche2_cost_usd: number;
+  anti_chase_active: boolean;
+  anti_chase_max_atr: number;
+  anti_chase_pullback_atr: number;
+  gift_boost_atr: number;
+  updated_at_et?: string | null;
 }
 
 export interface AutoPilotEventLog {
@@ -1315,6 +1346,7 @@ export interface AutoPilotStatusResponse {
   strategy_id?: string;
   strategy_badge_fa?: string;
   config: AutoPilotConfig;
+  phase2_telemetry?: AutoPilotPhase2Telemetry | null;
   scheduler_running: boolean;
   kalshi_connected: boolean;
   now_utc: string;
@@ -1327,7 +1359,9 @@ export interface AutoPilotStatusResponse {
   today_cycle_state:
     | 'DISABLED'
     | 'POSITION_ENTERED'
+    | 'TRANCHE_1_OPEN'
     | 'WAITING_FOR_EDGE'
+    | 'WAITING_PULLBACK_ANTI_CHASE'
     | 'SKIPPED_BY_GATE'
     | 'SCANNING_WINDOW'
     | 'WAITING_FOR_WINDOW'
@@ -1347,9 +1381,12 @@ export type DailyReportStatus =
   | 'SETTLED_LOSS'
   | 'WAITING_FOR_WINDOW'
   | 'WAITING_FOR_EDGE'
+  | 'WAITING_PULLBACK_ANTI_CHASE'
   | 'MARKET_DATA_UNAVAILABLE'
   | 'SKIPPED_LOW_CONSENSUS'
-  | 'SKIPPED_NO_EDGE';
+  | 'SKIPPED_NO_EDGE'
+  | 'SKIPPED_ANTI_CHASE'
+  | 'T2_SKIPPED_ANTI_CHASE';
 
 export interface DailyReportTargetLevel {
   price: number;
@@ -1441,6 +1478,20 @@ export interface DailyReportLeg {
 export interface DailyPositionReport {
   report_id: string;
   idempotency_key: string;
+  parent_report_id?: string | null;
+  linked_t2_report_id?: string | null;
+  tranche_number?: number;
+  tranche_code?: 'T1' | 'T2' | 'T1_FULL' | string;
+  tranche_label?: string | null;
+  tranche_stage?: 'NO_POSITION' | 'TRANCHE_1_OPEN' | 'CYCLE_COMPLETE' | string | null;
+  t2_status?: string | null;
+  anchor_price_p0?: number | null;
+  anchor_source?: string | null;
+  atr_14d?: number | null;
+  spot_price_at_eval?: number | null;
+  favorable_move_atr?: number | null;
+  anti_chase_triggered?: boolean;
+  gift_boost_triggered?: boolean;
   strategy_id?: string;
   strategy_badge_fa?: string;
   is_locked_final: boolean;

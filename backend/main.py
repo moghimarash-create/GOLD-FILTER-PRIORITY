@@ -648,6 +648,10 @@ class AutoPilotConfigRequest(BaseModel):
     auto_tp_enabled: Optional[bool] = None
     runner_tp_cents: Optional[int] = None
     auto_sync_sheets: Optional[bool] = None
+    anchor_two_tranche_enabled: Optional[bool] = None
+    tranche1_weight: Optional[float] = None
+    anti_chase_max_atr: Optional[float] = None
+    gift_boost_atr: Optional[float] = None
 
 
 class AutoPilotRunNowRequest(BaseModel):

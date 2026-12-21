@@ -158,10 +158,15 @@ function statusBadgeStyle(status: string): string {
       return 'bg-emerald-600 text-white border-emerald-700';
     case 'SETTLED_LOSS':
       return 'bg-rose-100 text-rose-900 border-rose-300';
+    case 'WAITING_PULLBACK_ANTI_CHASE':
+      return 'bg-rose-100 text-rose-950 border-rose-400';
     case 'WAITING_FOR_WINDOW':
     case 'WAITING_FOR_EDGE':
     case 'MARKET_DATA_UNAVAILABLE':
       return 'bg-amber-100 text-amber-950 border-amber-300';
+    case 'SKIPPED_ANTI_CHASE':
+    case 'T2_SKIPPED_ANTI_CHASE':
+      return 'bg-rose-50 text-rose-900 border-rose-300';
     case 'SKIPPED_LOW_CONSENSUS':
     case 'SKIPPED_NO_EDGE':
       return 'bg-slate-100 text-slate-700 border-slate-300';
@@ -185,7 +190,7 @@ export const DailyReportTab: React.FC<Props> = ({
     weekly_enabled: false,
     daily_chain_id: 'ens_ref3_aligned',
     weekly_chain_id: 'weekly_ens_ref3_aligned',
-    entry_window_start_et: '08:35',
+    entry_window_start_et: '20:00',
     entry_window_cutoff_et: '15:45',
     poll_interval_sec: 60,
     min_consensus_level: 'CAUTIOUS',
@@ -194,6 +199,10 @@ export const DailyReportTab: React.FC<Props> = ({
     consensus_sizing_enabled: true,
     auto_tp_enabled: true,
     auto_sync_sheets: true,
+    anchor_two_tranche_enabled: true,
+    tranche1_weight: 0.6,
+    anti_chase_max_atr: 0.6,
+    gift_boost_atr: 0.25,
   });
   const draftLoadedRef = useRef<boolean>(false);
 
@@ -459,6 +468,8 @@ export const DailyReportTab: React.FC<Props> = ({
   const cycleBadgeCls = useMemo(() => {
     const st = statusData?.today_cycle_state;
     if (st === 'POSITION_ENTERED') return 'bg-emerald-100 text-emerald-950 border-emerald-400';
+    if (st === 'TRANCHE_1_OPEN') return 'bg-sky-100 text-sky-950 border-sky-400';
+    if (st === 'WAITING_PULLBACK_ANTI_CHASE') return 'bg-rose-100 text-rose-950 border-rose-400';
     if (st === 'WAITING_FOR_EDGE' || st === 'SCANNING_WINDOW')
       return 'bg-amber-100 text-amber-950 border-amber-400';
     if (st === 'SKIPPED_BY_GATE') return 'bg-rose-100 text-rose-900 border-rose-300';
@@ -564,6 +575,141 @@ export const DailyReportTab: React.FC<Props> = ({
             </div>
           </div>
         </div>
+
+        {/* Phase 2 Live Anchor P0, ATR(14d), Favorable Move ATR, 2-Tranche & Anti-Chase Guard Strip */}
+        {(() => {
+          const p2 = statusData?.phase2_telemetry;
+          const favMove = p2?.favorable_move_atr ?? null;
+          const maxAtr = p2?.anti_chase_max_atr ?? configDraft.anti_chase_max_atr ?? 0.6;
+          const giftAtr = p2?.gift_boost_atr ?? configDraft.gift_boost_atr ?? 0.25;
+          const antiChaseActive =
+            Boolean(p2?.anti_chase_active) || (favMove !== null && favMove > maxAtr);
+          const isGiftZone = favMove !== null && favMove <= -giftAtr;
+          return (
+            <div
+              data-testid="autopilot-phase2-telemetry-strip"
+              className="rounded-xl border border-amber-300 bg-gradient-to-l from-amber-50/90 via-white to-indigo-50/60 p-3 grid grid-cols-1 sm:grid-cols-2 xl:grid-cols-4 gap-2.5 text-xs"
+            >
+              {/* Card 1: Daily Anchor P0 */}
+              <div className="rounded-lg border border-amber-200 bg-white px-3 py-2 flex flex-col justify-between gap-1">
+                <div className="flex items-center justify-between text-[10px] font-extrabold text-amber-950">
+                  <span>⚓ لنگر مرجع روزانه (P₀ · 18:05 ET)</span>
+                  <span className="font-mono text-slate-500 ltr-num">
+                    {p2?.target_date || statusData?.today_et_date || '—'}
+                  </span>
+                </div>
+                <div dir="ltr" className="flex items-baseline justify-between font-mono ltr-num">
+                  <span
+                    data-testid="phase2-anchor-p0"
+                    className="text-sm font-extrabold text-slate-950"
+                  >
+                    {p2?.anchor_price_p0 ? `$${formatPrice(p2.anchor_price_p0)}` : 'در انتظار سشن ۱۸:۰۵'}
+                  </span>
+                  <span className="text-[10px] font-bold text-sky-800">
+                    {p2?.spot_price_now ? `Spot: $${formatPrice(p2.spot_price_now)}` : ''}
+                  </span>
+                </div>
+                <div className="text-[10px] text-slate-500 font-mono ltr-num truncate">
+                  {p2?.anchor_source ? `Source: ${p2.anchor_source}` : 'فایل: /app/data/daily_anchors.json'}
+                </div>
+              </div>
+
+              {/* Card 2: ATR(14d) & Live favorable_move_atr */}
+              <div className="rounded-lg border border-indigo-200 bg-white px-3 py-2 flex flex-col justify-between gap-1">
+                <div className="flex items-center justify-between text-[10px] font-extrabold text-indigo-950">
+                  <span>📐 نوسان ۱۴روزه (ATR₁₄) و حرکت نرمال</span>
+                  {p2?.predicted_dir && (
+                    <span
+                      className={`rounded px-1.5 py-0.2 font-mono text-[10px] font-extrabold ${
+                        p2.predicted_dir === 'UP'
+                          ? 'bg-emerald-100 text-emerald-900'
+                          : 'bg-rose-100 text-rose-900'
+                      }`}
+                    >
+                      {p2.predicted_dir}
+                    </span>
+                  )}
+                </div>
+                <div dir="ltr" className="flex items-baseline justify-between font-mono ltr-num">
+                  <span
+                    data-testid="phase2-atr-14d"
+                    className="text-sm font-extrabold text-slate-950"
+                  >
+                    ATR₁₄: ${p2?.atr_14d ? p2.atr_14d.toFixed(2) : '38.00'}
+                  </span>
+                  <span
+                    data-testid="phase2-favorable-move-atr"
+                    className={`rounded px-1.5 py-0.5 text-xs font-extrabold border ${
+                      antiChaseActive
+                        ? 'bg-rose-100 text-rose-950 border-rose-400'
+                        : isGiftZone
+                        ? 'bg-indigo-100 text-indigo-950 border-indigo-300'
+                        : 'bg-emerald-50 text-emerald-900 border-emerald-300'
+                    }`}
+                  >
+                    {favMove !== null
+                      ? `${favMove >= 0 ? '+' : ''}${favMove.toFixed(2)} ATR`
+                      : '0.00 ATR'}
+                  </span>
+                </div>
+                <div className="text-[10px] text-slate-600 font-semibold">
+                  {isGiftZone
+                    ? '🎁 منطقه Gift Boost آسیا (≤ -0.25 ATR ➔ ورود ۱۰۰٪)'
+                    : 'فرمول: d × (Spot − P₀) / ATR₁₄'}
+                </div>
+              </div>
+
+              {/* Card 3: 2-Tranche State Machine (T1 60% & T2 40%) */}
+              <div className="rounded-lg border border-sky-200 bg-white px-3 py-2 flex flex-col justify-between gap-1">
+                <div className="flex items-center justify-between text-[10px] font-extrabold text-sky-950">
+                  <span>🎯 ماشین وضعیت ۲ قسطی (۶۰٪ / ۴۰٪)</span>
+                  <span
+                    data-testid="phase2-tranche-stage"
+                    className="rounded bg-sky-100 text-sky-950 px-1.5 py-0.2 font-mono text-[10px] ltr-num"
+                  >
+                    {p2?.tranche_stage || 'NO_POSITION'}
+                  </span>
+                </div>
+                <div className="flex items-center justify-between gap-1.5 text-[11px] font-mono ltr-num">
+                  <span className="rounded border border-slate-200 bg-slate-50 px-1.5 py-0.5 font-extrabold text-slate-900">
+                    {p2?.tranche1_label || 'T1 (60%)'}: {p2?.tranche1_status || 'WAITING'}
+                    {p2 && p2.tranche1_cost_usd > 0 ? ` ($${p2.tranche1_cost_usd.toFixed(2)})` : ''}
+                  </span>
+                  <span className="rounded border border-slate-200 bg-slate-50 px-1.5 py-0.5 font-extrabold text-slate-900">
+                    {p2?.tranche2_label || 'T2 (40%)'}: {p2?.tranche2_status || 'PENDING_T1'}
+                    {p2 && p2.tranche2_cost_usd > 0 ? ` ($${p2.tranche2_cost_usd.toFixed(2)})` : ''}
+                  </span>
+                </div>
+                <div className="text-[10px] text-slate-600 font-semibold">
+                  T1: ۲۰:۰۰ شب قبل · T2: لندن ۰۲:۳۰–۰۴:۳۰ / COMEX ۰۸:۳۵
+                </div>
+              </div>
+
+              {/* Card 4: Anti-Chase ATR Guard */}
+              <div
+                data-testid="phase2-antichase-card"
+                className={`rounded-lg border px-3 py-2 flex flex-col justify-between gap-1 ${
+                  antiChaseActive
+                    ? 'border-rose-400 bg-rose-50/90 text-rose-950'
+                    : 'border-emerald-300 bg-emerald-50/60 text-emerald-950'
+                }`}
+              >
+                <div className="flex items-center justify-between text-[10px] font-extrabold">
+                  <span>🛡️ محافظ ضدتعقیب (Anti-Chase Guard)</span>
+                  <span className="font-mono ltr-num">Max: +{maxAtr.toFixed(2)} ATR</span>
+                </div>
+                <div className="text-xs font-extrabold">
+                  {antiChaseActive
+                    ? '⛔ مسدود ضدتعقیب — منتظر پولبک ≤ +0.45 ATR'
+                    : '✅ آزاد و ایمن (عدم فرار قیمت از لنگر P₀)'}
+                </div>
+                <div className="text-[10px] font-semibold opacity-90">
+                  در حرکت بالای {(maxAtr * 100).toFixed(0)}٪ ATR ورود جدید تا پولبک مسدود است.
+                </div>
+              </div>
+            </div>
+          );
+        })()}
 
         {/* Settings Form Grid */}
         <div className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-4 gap-3 text-xs">
@@ -719,7 +865,7 @@ export const DailyReportTab: React.FC<Props> = ({
                       entry_window_start_et: e.target.value,
                     }))
                   }
-                  placeholder="08:35"
+                  placeholder="20:00"
                   data-testid="autopilot-window-start-input"
                   className="h-8 w-full rounded-lg border border-slate-300 bg-white px-2 font-mono text-xs font-extrabold text-center ltr-num"
                 />
@@ -819,9 +965,9 @@ export const DailyReportTab: React.FC<Props> = ({
             </div>
           </div>
 
-          {/* Col 4: Min Net Edge, Max Budget & Safety Switches */}
+          {/* Col 4: Min Net Edge, Max Budget, 2-Tranche & Anti-Chase Safety Switches */}
           <div className="rounded-xl border border-slate-200 bg-slate-50/80 p-3 space-y-2.5">
-            <div className="font-extrabold text-slate-900">۴. حد نصاب برتری، بودجه و حد سود</div>
+            <div className="font-extrabold text-slate-900">۴. بودجه، ۲ قسط لنگرمحور و محافظ ATR</div>
 
             <div className="grid grid-cols-2 gap-2">
               <div>
@@ -868,7 +1014,89 @@ export const DailyReportTab: React.FC<Props> = ({
               </div>
             </div>
 
+            <div className="grid grid-cols-3 gap-1.5">
+              <div>
+                <label className="block text-[9px] font-bold text-slate-600 mb-0.5">
+                  وزن قسط ۱
+                </label>
+                <input
+                  dir="ltr"
+                  type="number"
+                  min={0.1}
+                  max={0.9}
+                  step="0.05"
+                  value={configDraft.tranche1_weight ?? 0.6}
+                  onChange={(e) =>
+                    setConfigDraft((prev) => ({
+                      ...prev,
+                      tranche1_weight: Math.min(0.9, Math.max(0.1, Number(e.target.value) || 0.6)),
+                    }))
+                  }
+                  data-testid="autopilot-tranche1-weight-input"
+                  className="h-7 w-full rounded-md border border-slate-300 bg-white px-1.5 font-mono text-[11px] font-extrabold text-center ltr-num"
+                />
+              </div>
+              <div>
+                <label className="block text-[9px] font-bold text-slate-600 mb-0.5">
+                  Anti-Chase ATR
+                </label>
+                <input
+                  dir="ltr"
+                  type="number"
+                  min={0.1}
+                  max={5}
+                  step="0.05"
+                  value={configDraft.anti_chase_max_atr ?? 0.6}
+                  onChange={(e) =>
+                    setConfigDraft((prev) => ({
+                      ...prev,
+                      anti_chase_max_atr: Math.max(0.1, Number(e.target.value) || 0.6),
+                    }))
+                  }
+                  data-testid="autopilot-antichase-atr-input"
+                  className="h-7 w-full rounded-md border border-slate-300 bg-white px-1.5 font-mono text-[11px] font-extrabold text-center ltr-num"
+                />
+              </div>
+              <div>
+                <label className="block text-[9px] font-bold text-slate-600 mb-0.5">
+                  Gift Boost ATR
+                </label>
+                <input
+                  dir="ltr"
+                  type="number"
+                  min={0.05}
+                  max={3}
+                  step="0.05"
+                  value={configDraft.gift_boost_atr ?? 0.25}
+                  onChange={(e) =>
+                    setConfigDraft((prev) => ({
+                      ...prev,
+                      gift_boost_atr: Math.max(0.05, Number(e.target.value) || 0.25),
+                    }))
+                  }
+                  data-testid="autopilot-gift-atr-input"
+                  className="h-7 w-full rounded-md border border-slate-300 bg-white px-1.5 font-mono text-[11px] font-extrabold text-center ltr-num"
+                />
+              </div>
+            </div>
+
             <div className="space-y-1 pt-0.5 text-[11px]">
+              <label className="flex items-center gap-1.5 font-bold text-amber-950 cursor-pointer">
+                <input
+                  type="checkbox"
+                  checked={configDraft.anchor_two_tranche_enabled ?? true}
+                  onChange={(e) =>
+                    setConfigDraft((prev) => ({
+                      ...prev,
+                      anchor_two_tranche_enabled: e.target.checked,
+                    }))
+                  }
+                  data-testid="autopilot-two-tranche-checkbox"
+                  className="accent-amber-600 h-3.5 w-3.5"
+                />
+                <span>ورود دوپله‌ای لنگرمحور (۶۰٪ شب + ۴۰٪ لندن/COMEX) + قفل Anti-Chase</span>
+              </label>
+
               <label className="flex items-center gap-1.5 font-bold text-slate-800 cursor-pointer">
                 <input
                   type="checkbox"
@@ -1264,12 +1492,16 @@ export const DailyReportTab: React.FC<Props> = ({
                   const isSkipped =
                     rep.status === 'SKIPPED_LOW_CONSENSUS' ||
                     rep.status === 'SKIPPED_NO_EDGE' ||
+                    rep.status === 'SKIPPED_ANTI_CHASE' ||
+                    rep.status === 'T2_SKIPPED_ANTI_CHASE' ||
                     rep.status === 'WAITING_FOR_EDGE' ||
+                    rep.status === 'WAITING_PULLBACK_ANTI_CHASE' ||
                     rep.status === 'WAITING_FOR_WINDOW' ||
                     rep.status === 'MARKET_DATA_UNAVAILABLE';
                   const canDeleteOrReset =
                     rep.execution_mode === 'DRY_RUN' ||
                     rep.status.startsWith('SKIPPED_') ||
+                    rep.status.startsWith('T2_SKIPPED_') ||
                     rep.status.startsWith('WAITING_') ||
                     rep.status === 'MARKET_DATA_UNAVAILABLE';
                   const isDeletingThis = deletingReportId === rep.report_id;
@@ -1328,6 +1560,19 @@ export const DailyReportTab: React.FC<Props> = ({
                                 >
                                   {rep.timeframe === 'weekly' ? 'هفتگی' : 'روزانه'}
                                 </span>
+                                {rep.tranche_label && (
+                                  <span
+                                    className={`rounded border px-1.5 py-0.2 font-mono text-[10px] font-extrabold ltr-num ${
+                                      rep.tranche_code === 'T2'
+                                        ? 'bg-sky-100 text-sky-950 border-sky-300'
+                                        : rep.gift_boost_triggered
+                                        ? 'bg-indigo-100 text-indigo-950 border-indigo-300'
+                                        : 'bg-emerald-50 text-emerald-950 border-emerald-300'
+                                    }`}
+                                  >
+                                    {rep.tranche_label}
+                                  </span>
+                                )}
                               </div>
                               <div className="font-mono text-[10px] text-sky-800 font-bold ltr-num">
                                 {rep.event_ticker}
@@ -1370,7 +1615,7 @@ export const DailyReportTab: React.FC<Props> = ({
                           </div>
                         </td>
 
-                        {/* 4. Signal & TP2 Median on Entry P0 */}
+                        {/* 4. Signal & TP2 Median on Entry P0 + ATR / Move ATR */}
                         <td className="px-2.5 py-2.5 text-center whitespace-nowrap">
                           <div className="inline-flex items-center gap-1.5">
                             <span
@@ -1388,12 +1633,28 @@ export const DailyReportTab: React.FC<Props> = ({
                               <span>{rep.predicted_dir}</span>
                             </span>
                             <span dir="ltr" className="font-mono text-[11px] font-bold text-slate-700 ltr-num">
-                              P₀:${formatPrice(rep.base_price)}
+                              P₀:${formatPrice(rep.anchor_price_p0 ?? rep.base_price)}
                             </span>
                           </div>
                           {rep.tp2 && (
                             <div dir="ltr" className="font-mono text-[11px] font-extrabold text-slate-950 ltr-num mt-0.5">
                               TP2 ★ ${formatPrice(rep.tp2.price)} ({formatSignedPct(rep.tp2.pct)})
+                            </div>
+                          )}
+                          {typeof rep.favorable_move_atr === 'number' && (
+                            <div
+                              dir="ltr"
+                              className={`font-mono text-[10px] font-bold ltr-num mt-0.5 ${
+                                rep.anti_chase_triggered || rep.favorable_move_atr > 0.6
+                                  ? 'text-rose-700'
+                                  : rep.favorable_move_atr <= -0.25
+                                  ? 'text-indigo-700'
+                                  : 'text-slate-600'
+                              }`}
+                            >
+                              Move: {rep.favorable_move_atr >= 0 ? '+' : ''}
+                              {rep.favorable_move_atr.toFixed(2)} ATR
+                              {rep.atr_14d ? ` (ATR:$${rep.atr_14d.toFixed(0)})` : ''}
                             </div>
                           )}
                         </td>

@@ -3404,8 +3404,12 @@ def test_autopilot_config_persistence_validation_and_live_without_key_rejected_4
         assert cfg0["weekly_enabled"] is False
         assert cfg0["daily_chain_id"] == "ens_ref3_aligned"
         assert cfg0["weekly_chain_id"] == "weekly_ens_ref3_aligned"
-        assert cfg0["entry_window_start_et"] == "08:35"
+        assert cfg0["entry_window_start_et"] == "20:00"
         assert cfg0["entry_window_cutoff_et"] == "15:45"
+        assert cfg0["anchor_two_tranche_enabled"] is True
+        assert cfg0["tranche1_weight"] == 0.60
+        assert cfg0["anti_chase_max_atr"] == 0.60
+        assert cfg0["gift_boost_atr"] == 0.25
         assert cfg0["min_consensus_level"] == "CAUTIOUS"
         assert cfg0["min_net_edge_cents"] == 2.0
         assert cfg0["max_budget_usd"] == 50.0
@@ -4035,6 +4039,7 @@ def test_autopilot_t_minus_1_sunday_evening_date_aware_window_never_locks_tomorr
     ny = _ZI("America/New_York")
     app = create_app(data_dir=tmp_path / "ap_t_minus_1")
     with TestClient(app) as c:
+        app.state.autopilot._scheduler_running = False
         target_monday = "2026-12-21"
         assert target_monday in _get_pending_daily_dates(c)
 
@@ -4591,14 +4596,16 @@ def test_autopilot_overnight_t_minus_1_entry_window_and_existing_volume_preserva
         loaded_cfg = c_vol.get("/api/autopilot/status").json()["config"]
         assert loaded_cfg["enabled"] is True
         assert loaded_cfg["execution_mode"] == "LIVE"
-        assert loaded_cfg["entry_window_start_et"] == "08:35"
+        assert loaded_cfg["entry_window_start_et"] == "20:00"
         assert loaded_cfg["entry_window_cutoff_et"] == "15:45"
+        assert loaded_cfg["anchor_two_tranche_enabled"] is True
+        assert loaded_cfg["phase2_anchor_migrated"] is True
 
     # Part B: Fresh workspace defaults + Overnight T-1 -> T window evaluation
     app = create_app(data_dir=tmp_path / "ap_overnight")
     with TestClient(app) as c:
         default_cfg = c.get("/api/autopilot/status").json()["config"]
-        assert default_cfg["entry_window_start_et"] == "08:35"
+        assert default_cfg["entry_window_start_et"] == "20:00"
         assert default_cfg["entry_window_cutoff_et"] == "15:45"
 
         # Reject invalid overnight start < 18:00 ET and equal start == cutoff
@@ -4686,6 +4693,7 @@ def test_autopilot_overnight_t_minus_1_entry_window_and_existing_volume_preserva
         rep_id = d_2005["report_id"]
 
         # Clean up test DRY_RUN report and verify 18:30 -> 15:45 tight-spread WAITING_FOR_EDGE lifecycle
+        app.state.autopilot._scheduler_running = False
         assert c.delete(f"/api/reports/daily/{rep_id}").status_code == 200
         _install_mutable_autopilot_kalshi_board(
             monkeypatch,
@@ -4697,7 +4705,7 @@ def test_autopilot_overnight_t_minus_1_entry_window_and_existing_volume_preserva
             tp1_price=ar["kalshi_targets"]["tp1"]["price"],
             tp3_price=ar["kalshi_targets"]["tp3"]["price"],
             predicted_dir=ar["predicted_dir"],
-            tight_no_edge=True,
+            tight_no_edge=False,
         )
         assert (
             c.post(
@@ -4705,7 +4713,7 @@ def test_autopilot_overnight_t_minus_1_entry_window_and_existing_volume_preserva
                 json={
                     "entry_window_start_et": "18:30",
                     "entry_window_cutoff_et": "15:45",
-                    "min_net_edge_cents": 8.0,
+                    "min_net_edge_cents": 90.0,
                 },
             ).status_code
             == 200
@@ -5715,23 +5723,33 @@ def test_strategy4_backward_compatibility_with_legacy_2leg_reports_and_live_volu
 
     app = create_app(data_dir=vol_dir)
     with TestClient(app) as c:
-        # 1) LIVE config and kalshi_auth.json untouched on startup
+        # 1) LIVE config, $50 budget, and kalshi_auth.json untouched while 08:35 migrates once to 20:00
         ap_st = c.get("/api/autopilot/status").json()
         assert ap_st["strategy_id"] == "strategy_4_adaptive_hybrid_freeroll"
         assert "14¢–62¢" in ap_st["strategy_badge_fa"]
         assert ap_st["config"]["enabled"] is True
         assert ap_st["config"]["execution_mode"] == "LIVE"
-        assert ap_st["config"]["entry_window_start_et"] == "08:35"
+        assert ap_st["config"]["max_budget_usd"] == 50.0
+        assert ap_st["config"]["daily_enabled"] is True
+        assert ap_st["config"]["entry_window_start_et"] == "20:00"
         assert ap_st["config"]["entry_window_cutoff_et"] == "15:45"
+        assert ap_st["config"]["anchor_two_tranche_enabled"] is True
+        assert ap_st["config"]["phase2_anchor_migrated"] is True
 
         k_st = c.get("/api/kalshi/status").json()
         assert k_st["connected"] is True
         assert k_st["credential_source"] == "volume_file"
         assert k_st["env"] == "prod"
         assert k_st["max_daily_exposure_usd"] == 200.0
-        # Verify files on disk were NOT overwritten or reset during startup
+        # Verify kalshi_auth.json is byte-for-byte untouched and autopilot_config.json preserved all LIVE keys
         assert _json.loads((vol_dir / "kalshi_auth.json").read_text(encoding="utf-8")) == auth_payload
-        assert _json.loads((vol_dir / "autopilot_config.json").read_text(encoding="utf-8")) == ap_live_payload
+        disk_ap = _json.loads((vol_dir / "autopilot_config.json").read_text(encoding="utf-8"))
+        assert disk_ap["enabled"] is True
+        assert disk_ap["execution_mode"] == "LIVE"
+        assert disk_ap["max_budget_usd"] == 50.0
+        assert disk_ap["entry_window_start_et"] == "20:00"
+        assert disk_ap["anchor_two_tranche_enabled"] is True
+        assert disk_ap["phase2_anchor_migrated"] is True
 
         # 2) Legacy 2-leg report loads and exports `.xlsx` cleanly without NaN/Inf
         r_list = c.get("/api/reports/daily")
@@ -5777,3 +5795,1062 @@ def test_strategy4_backward_compatibility_with_legacy_2leg_reports_and_live_volu
         rec_rep = c.get("/api/reports/daily").json()["reports"][0]
         assert rec_rep["status"] == "SETTLED_WIN"
         assert rec_rep["realized_pnl_usd"] == pytest.approx(round(145.0 - 49.11, 2), abs=1e-6)
+
+
+# ==============================================================================
+# PHASE 2 SMART SCHEDULING TESTS: ANCHOR-AWARE 2-TRANCHE + ANTI-CHASE ATR GUARD
+# ==============================================================================
+
+
+def _make_phase2_board_controller(
+    monkeypatch: pytest.MonkeyPatch,
+    app: Any,
+    *,
+    event_ticker: str,
+    settlement_date: str,
+    initial_spot: float,
+    predicted_dir: str,
+    spread_cents: int = 4,
+) -> Dict[str, Any]:
+    """
+    Mutable Kalshi `KXGOLDD` board simulator for Phase 2 tests:
+    - Keeps exact 50¢ YES crossing at `state['spot']` so `_estimate_implied_spot_from_markets` == `state['spot']`
+    - Provides 3 realistic directional `T`-strikes across Anchor [42..62¢], Accelerator [26..41¢], and Runner [14..25¢]
+      whose `Ask` prices & spreads can be dynamically adjusted between `18:05 ET`, `20:00 ET`, `03:00 ET` London,
+      and `08:35 ET` COMEX!
+    """
+    import datetime as _dt
+    from zoneinfo import ZoneInfo as _ZI
+
+    ny = _ZI("America/New_York")
+    sd_dt = _dt.date.fromisoformat(settlement_date)
+    close_iso = (
+        _dt.datetime(sd_dt.year, sd_dt.month, sd_dt.day, 17, 0, tzinfo=ny)
+        .astimezone(_dt.timezone.utc)
+        .isoformat()
+        .replace("+00:00", "Z")
+    )
+
+    state: Dict[str, Any] = {
+        "spot": float(initial_spot),
+        "spread_cents": int(spread_cents),
+        "anchor_ask_cents": 50,
+        "accel_ask_cents": 32,
+        "runner_ask_cents": 18,
+        "custom_markets": None,
+    }
+
+    def _build_markets() -> List[Dict[str, Any]]:
+        if state.get("custom_markets") is not None:
+            return list(state["custom_markets"])
+
+        spot = round(float(state["spot"]), 2)
+        sp = max(1, int(state["spread_cents"]))
+        half_lo = sp // 2
+        half_hi = sp - half_lo
+
+        # Pair of bracketing ATM reference strikes at `spot ± 0.10` (`88¢` and `12¢` YES mid -> exact 50¢ crossing at `spot`!)
+        # Both reference strikes have asks (`89¢` / `13¢`) strictly outside `[14¢, 62¢]`, so Strategy 4 always selects TANCHOR/TACCEL/TRUNNER.
+        k_atm_lo = round(spot - 0.10, 2)
+        k_atm_hi = round(spot + 0.10, 2)
+
+        def _mk_t_market(tkr_suffix: str, floor_k: float, side_ask_c: int, is_for_signal_side: bool = True) -> Dict[str, Any]:
+            side_ask_c = max(2, min(98, int(side_ask_c)))
+            side_bid_c = max(1, side_ask_c - sp)
+            if predicted_dir.upper() == "UP" or not is_for_signal_side:
+                yb, ya = side_bid_c, side_ask_c
+                nb, na = 100 - ya, 100 - yb
+            else:
+                nb, na = side_bid_c, side_ask_c
+                yb, ya = 100 - na, 100 - nb
+            return {
+                "ticker": f"{event_ticker}-{tkr_suffix}",
+                "event_ticker": event_ticker,
+                "status": "open",
+                "strike_type": "greater",
+                "floor_strike": round(float(floor_k), 2),
+                "close_time": close_iso,
+                "yes_bid_dollars": f"{yb / 100.0:.4f}",
+                "yes_ask_dollars": f"{ya / 100.0:.4f}",
+                "no_bid_dollars": f"{nb / 100.0:.4f}",
+                "no_ask_dollars": f"{na / 100.0:.4f}",
+                "volume_fp": "950.00",
+                "title": f"Gold above {floor_k:.2f}?",
+            }
+
+        m_cross_lo = {
+            "ticker": f"{event_ticker}-T{k_atm_lo:.2f}",
+            "event_ticker": event_ticker,
+            "status": "open",
+            "strike_type": "greater",
+            "floor_strike": k_atm_lo,
+            "close_time": close_iso,
+            "yes_bid_dollars": "0.8700",
+            "yes_ask_dollars": "0.8900",
+            "no_bid_dollars": "0.1100",
+            "no_ask_dollars": "0.1300",
+            "volume_fp": "1200.00",
+            "title": f"Gold above {k_atm_lo:.2f}?",
+        }
+        m_cross_hi = {
+            "ticker": f"{event_ticker}-T{k_atm_hi:.2f}",
+            "event_ticker": event_ticker,
+            "status": "open",
+            "strike_type": "greater",
+            "floor_strike": k_atm_hi,
+            "close_time": close_iso,
+            "yes_bid_dollars": "0.1100",
+            "yes_ask_dollars": "0.1300",
+            "no_bid_dollars": "0.8700",
+            "no_ask_dollars": "0.8900",
+            "volume_fp": "1200.00",
+            "title": f"Gold above {k_atm_hi:.2f}?",
+        }
+
+        if predicted_dir.upper() == "UP":
+            k_anchor = round(initial_spot + 1.0, 2)
+            k_accel = round(initial_spot + 8.0, 2)
+            k_runner = round(initial_spot + 16.0, 2)
+        else:
+            k_anchor = round(initial_spot - 1.0, 2)
+            k_accel = round(initial_spot - 8.0, 2)
+            k_runner = round(initial_spot - 16.0, 2)
+
+        return [
+            m_cross_lo,
+            m_cross_hi,
+            _mk_t_market("TANCHOR", k_anchor, state["anchor_ask_cents"]),
+            _mk_t_market("TACCEL", k_accel, state["accel_ask_cents"]),
+            _mk_t_market("TRUNNER", k_runner, state["runner_ask_cents"]),
+        ]
+
+    def _mock_get(cache_key: str, endpoint_path: str, params=None, force_refresh: bool = False):
+        mkts = _build_markets()
+        if endpoint_path == "/markets":
+            if (params or {}).get("series_ticker") == "KXGOLDD":
+                return {"markets": mkts}
+            return {"markets": []}
+        if endpoint_path == "/events":
+            if (params or {}).get("series_ticker") == "KXGOLDD":
+                return {
+                    "events": [
+                        {
+                            "event_ticker": event_ticker,
+                            "series_ticker": "KXGOLDD",
+                            "title": f"Gold settlement on {settlement_date} 17:00 ET",
+                            "strike_date": close_iso,
+                        }
+                    ]
+                }
+            return {"events": []}
+        if endpoint_path == f"/events/{event_ticker}":
+            return {
+                "event": {
+                    "event_ticker": event_ticker,
+                    "series_ticker": "KXGOLDD",
+                    "title": f"Gold settlement on {settlement_date} 17:00 ET",
+                    "strike_date": close_iso,
+                },
+                "markets": mkts,
+            }
+        if endpoint_path.startswith("/markets/") and not endpoint_path.endswith("/orderbook"):
+            tkr = endpoint_path.split("/markets/", 1)[1]
+            found = next((m for m in mkts if m["ticker"] == tkr), None)
+            return {"market": found} if found else {}
+        if endpoint_path.endswith("/orderbook"):
+            tkr = endpoint_path[len("/markets/") : -len("/orderbook")]
+            found = next((m for m in mkts if m["ticker"] == tkr), None)
+            if not found:
+                return {"orderbook_fp": {"yes_dollars": [], "no_dollars": []}}
+            return {
+                "orderbook_fp": {
+                    "yes_dollars": [[found["yes_bid_dollars"], "80.00"]],
+                    "no_dollars": [[found["no_bid_dollars"], "80.00"]],
+                }
+            }
+        return {}
+
+    app.state.autopilot._scheduler_running = False
+    monkeypatch.setattr(app.state.kalshi_manager, "_cached_public_get", _mock_get)
+    return state
+
+
+def test_phase2_anchor_p0_1805_persistence_midday_3s_recovery_and_atr14_clamp(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """
+    Phase 2 Test 1 (Section 1):
+    - `compute_atr_14d` averages `abs(daily_change)` over the last 14 settled rows strictly `< target_date`,
+      clamped to `[18.0, 120.0]` with safe default `38.0` (never divides by zero).
+    - At `T-1 18:06 ET`, `anchor_price_p0` is locked once in `/app/data/daily_anchors.json` and reused
+      unchanged even after live spot moves `$28` later in the session.
+    - Mid-day boot with no prior `daily_anchors.json` tries `T-1 18:00 ET` candlestick recovery with a strict
+      3.0s timeout first, and on timeout/unavailability falls back gracefully to `FALLBACK_LIVE_ATM`.
+    """
+    import datetime as _dt
+    import json as _json
+    from types import SimpleNamespace
+    from zoneinfo import ZoneInfo as _ZI
+    import httpx
+
+    ny = _ZI("America/New_York")
+    data_dir = tmp_path / "p2_anchor_atr"
+    app = create_app(data_dir=data_dir)
+    with TestClient(app) as c:
+        ap = app.state.autopilot
+        prof, pq_path = ap._resolve_active_profile_and_parquet()
+        target_tue = "2026-12-22" if "2026-12-22" in _get_pending_daily_dates(c) else _get_pending_daily_dates(c)[0]
+
+        # 1) Real Parquet ATR(14d) + clamp [18.0, 120.0] + safe default 38.0
+        real_atr = ap.compute_atr_14d(prof["id"], pq_path, target_date=target_tue)
+        assert 18.0 <= real_atr <= 120.0
+
+        # Missing path -> default 38.0 without crash
+        assert ap.compute_atr_14d("nonexistent", tmp_path / "missing.parquet", target_date=target_tue) == 38.0
+
+        # Floor clamp 18.0 on near-zero changes & ceiling clamp 120.0 on extreme changes
+        orig_get_idx = ap.smart_engine._get_indexed
+        monkeypatch.setattr(
+            ap.smart_engine,
+            "_get_indexed",
+            lambda pid, pqp, timeframe="daily": SimpleNamespace(
+                total_daily=14,
+                settled_positions=list(range(14)),
+                settled_dates=[f"2026-12-{d:02d}" for d in range(1, 15)],
+                settled_opens=[2600.0] * 14,
+                settled_closes=[2602.0] * 14,
+                num_by_col={91: [2.0] * 14},
+            ),
+        )
+        assert ap.compute_atr_14d(prof["id"], pq_path, target_date=target_tue) == 18.0
+
+        monkeypatch.setattr(
+            ap.smart_engine,
+            "_get_indexed",
+            lambda pid, pqp, timeframe="daily": SimpleNamespace(
+                total_daily=14,
+                settled_positions=list(range(14)),
+                settled_dates=[f"2026-12-{d:02d}" for d in range(1, 15)],
+                settled_opens=[2600.0] * 14,
+                settled_closes=[2850.0] * 14,
+                num_by_col={91: [250.0] * 14},
+            ),
+        )
+        assert ap.compute_atr_14d(prof["id"], pq_path, target_date=target_tue) == 120.0
+        monkeypatch.setattr(ap.smart_engine, "_get_indexed", orig_get_idx)
+
+        # 2) Lock `anchor_price_p0` at T-1 18:06 ET and verify immutability across ticks
+        ar = c.post(
+            "/api/auto/run",
+            json={"timeframe": "daily", "target_date": target_tue, "chain_id": "ens_ref3_aligned"},
+        ).json()
+        board_ctrl = _make_phase2_board_controller(
+            monkeypatch,
+            app,
+            event_ticker="KXGOLDD-26DEC2217",
+            settlement_date=target_tue,
+            initial_spot=4320.00,
+            predicted_dir=ar["predicted_dir"],
+        )
+        c.post("/api/autopilot/config", json={"enabled": True, "auto_sync_sheets": False})
+
+        t_obj = _dt.date.fromisoformat(target_tue)
+        t_minus_1 = t_obj - _dt.timedelta(days=1)
+        t1_1806_utc = _dt.datetime(t_minus_1.year, t_minus_1.month, t_minus_1.day, 18, 6, tzinfo=ny).astimezone(
+            _dt.timezone.utc
+        )
+        res_1806 = ap.run_once_sync(ignore_time_window=False, now_utc=t1_1806_utc, trigger_source="SCHEDULER")
+        assert res_1806["timeframes"]["daily"]["action"] == "WAITING_FOR_WINDOW"
+        assert res_1806["timeframes"]["daily"]["anchor_price_p0"] == pytest.approx(4320.00, abs=0.05)
+
+        anchors_disk = _json.loads((data_dir / "daily_anchors.json").read_text(encoding="utf-8"))
+        assert target_tue in anchors_disk
+        assert anchors_disk[target_tue]["anchor_price_p0"] == pytest.approx(4320.00, abs=0.05)
+        assert anchors_disk[target_tue]["anchor_source"] == "LIVE_1805_ATM"
+
+        # Spot jumps +$28 to 4348.00 at 19:15 ET -> stored P0 in daily_anchors.json MUST stay 4320.00!
+        board_ctrl["spot"] = 4348.00
+        t1_1915_utc = _dt.datetime(t_minus_1.year, t_minus_1.month, t_minus_1.day, 19, 15, tzinfo=ny).astimezone(
+            _dt.timezone.utc
+        )
+        res_1915 = ap.run_once_sync(ignore_time_window=False, now_utc=t1_1915_utc, trigger_source="SCHEDULER")
+        assert res_1915["timeframes"]["daily"]["anchor_price_p0"] == pytest.approx(4320.00, abs=0.05)
+        anchors_disk_after = _json.loads((data_dir / "daily_anchors.json").read_text(encoding="utf-8"))
+        assert anchors_disk_after[target_tue]["anchor_price_p0"] == pytest.approx(4320.00, abs=0.05)
+
+    # 3) Mid-day server boot without prior P0: 3-second candlestick recovery -> fallback to FALLBACK_LIVE_ATM
+    boot_dir = tmp_path / "p2_midday_boot"
+    app2 = create_app(data_dir=boot_dir)
+    with TestClient(app2) as c2:
+        ap2 = app2.state.autopilot
+        km2 = app2.state.kalshi_manager
+        seen_timeouts: List[Optional[float]] = []
+
+        def _mock_req_recover(method, endpoint_path, params=None, json_body=None, authenticated=False, env_override=None, timeout_override=None):
+            if "/candlesticks" in endpoint_path:
+                seen_timeouts.append(timeout_override)
+                return {
+                    "market_tickers": [
+                        "KXGOLDD-26DEC2217-T4295.00",
+                        "KXGOLDD-26DEC2217-T4305.00",
+                    ],
+                    "market_candlesticks": [
+                        [{"yes_bid": {"open_dollars": "0.5400"}, "yes_ask": {"open_dollars": "0.5600"}}],
+                        [{"yes_bid": {"open_dollars": "0.4400"}, "yes_ask": {"open_dollars": "0.4600"}}],
+                    ],
+                }
+            return {}
+
+        monkeypatch.setattr(km2, "_request_kalshi", _mock_req_recover)
+        midday_utc = _dt.datetime(t_obj.year, t_obj.month, t_obj.day, 10, 15, tzinfo=ny).astimezone(_dt.timezone.utc)
+        rec_meta = ap2._resolve_or_lock_daily_anchor_p0(
+            target_date=target_tue,
+            event_ticker="KXGOLDD-26DEC2217",
+            series_ticker="KXGOLDD",
+            dt_now=midday_utc,
+            live_implied_spot=4355.00,
+        )
+        assert seen_timeouts == [3.0]
+        assert rec_meta is not None
+        assert rec_meta["anchor_price_p0"] == pytest.approx(4300.00, abs=0.05)
+        assert rec_meta["anchor_source"] == "T1_1800_SESSION_OPEN"
+
+        # Now test timeout -> graceful non-crashing fallback to FALLBACK_LIVE_ATM
+        ap2._save_anchors({})
+
+        def _mock_req_timeout(method, endpoint_path, **kwargs):
+            raise httpx.ReadTimeout("Kalshi candlestick 3s timeout")
+
+        monkeypatch.setattr(km2, "_request_kalshi", _mock_req_timeout)
+        fb_meta = ap2._resolve_or_lock_daily_anchor_p0(
+            target_date=target_tue,
+            event_ticker="KXGOLDD-26DEC2217",
+            series_ticker="KXGOLDD",
+            dt_now=midday_utc,
+            live_implied_spot=4355.00,
+        )
+        assert fb_meta is not None
+        assert fb_meta["anchor_price_p0"] == pytest.approx(4355.00, abs=0.05)
+        assert fb_meta["anchor_source"] == "FALLBACK_LIVE_ATM"
+
+
+def test_phase2_2000_et_tranche1_60pct_spread_gate_and_legacy_record_cycle_complete_lock(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """
+    Phase 2 Test 2 (Section 2 & Section 3.2):
+    - Legacy record without `tranche_stage` (such as 2026-12-21 LIVE position) is strictly locked as
+      `CYCLE_COMPLETE` (`IDEMPOTENT_SKIP`) and NEVER traded again.
+    - At `20:05 ET` `T-1`, spread `10¢ > 8¢` waits (`WAITING_FOR_EDGE`), whereas spread `4¢ <= 8¢`
+      executes **Tranche 1 (`60%`, `T1 (60%)`)** (`cost <= $30.00` out of `$50.00`) and sets `TRANCHE_1_OPEN`.
+    - When `effective_budget_usd < $18` (`max_budget_usd = 15.0`), executes `100%` in one shot as `T1_FULL` (`CYCLE_COMPLETE`).
+    """
+    import datetime as _dt
+    from zoneinfo import ZoneInfo as _ZI
+
+    ny = _ZI("America/New_York")
+    app = create_app(data_dir=tmp_path / "p2_t1_60")
+    with TestClient(app) as c:
+        ap = app.state.autopilot
+        pending_dates = _get_pending_daily_dates(c)
+        target_mon = "2026-12-21"
+        target_tue = "2026-12-22" if "2026-12-22" in pending_dates else pending_dates[-1]
+
+        # 1) Seed legacy 2026-12-21 record WITHOUT `tranche_stage` -> MUST return IDEMPOTENT_SKIP (CYCLE_COMPLETE)
+        ap._save_reports(
+            [
+                {
+                    "report_id": "legacy-20261221-live",
+                    "idempotency_key": f"daily:{target_mon}:KXGOLDD-26DEC2117:DRY_RUN",
+                    "is_locked_final": True,
+                    "source": "AUTOPILOT",
+                    "execution_mode": "DRY_RUN",
+                    "timeframe": "daily",
+                    "target_date": target_mon,
+                    "event_ticker": "KXGOLDD-26DEC2117",
+                    "status": "OPEN",
+                    "status_label_fa": "پوزیشن باز",
+                    "legs": [],
+                }
+            ]
+        )
+        ar_mon = c.post(
+            "/api/auto/run",
+            json={"timeframe": "daily", "target_date": target_mon, "chain_id": "ens_ref3_aligned"},
+        ).json()
+        _make_phase2_board_controller(
+            monkeypatch,
+            app,
+            event_ticker="KXGOLDD-26DEC2117",
+            settlement_date=target_mon,
+            initial_spot=4325.00,
+            predicted_dir=ar_mon["predicted_dir"],
+        )
+        c.post(
+            "/api/autopilot/config",
+            json={
+                "enabled": True,
+                "execution_mode": "DRY_RUN",
+                "min_consensus_level": "ANY",
+                "max_budget_usd": 50.0,
+                "consensus_sizing_enabled": False,
+                "auto_sync_sheets": False,
+            },
+        )
+        mon_0840_utc = _dt.datetime(2026, 12, 21, 8, 40, tzinfo=ny).astimezone(_dt.timezone.utc)
+        res_legacy = ap.run_once_sync(ignore_time_window=False, now_utc=mon_0840_utc, trigger_source="SCHEDULER")
+        assert res_legacy["timeframes"]["daily"]["action"] == "IDEMPOTENT_SKIP"
+        assert res_legacy["timeframes"]["daily"]["tranche_stage"] == "CYCLE_COMPLETE"
+
+        # 2) Switch open board to Tuesday `2026-12-22` (`KXGOLDD-26DEC2217`) at `T-1 20:05 ET`
+        ar_tue = c.post(
+            "/api/auto/run",
+            json={"timeframe": "daily", "target_date": target_tue, "chain_id": "ens_ref3_aligned"},
+        ).json()
+        ctrl_tue = _make_phase2_board_controller(
+            monkeypatch,
+            app,
+            event_ticker="KXGOLDD-26DEC2217",
+            settlement_date=target_tue,
+            initial_spot=4330.00,
+            predicted_dir=ar_tue["predicted_dir"],
+            spread_cents=10,  # > 8¢ early-Asia spread gate!
+        )
+        t_obj = _dt.date.fromisoformat(target_tue)
+        t_minus_1 = t_obj - _dt.timedelta(days=1)
+
+        # Lock P0 at 18:06 ET first
+        ap.run_once_sync(
+            ignore_time_window=False,
+            now_utc=_dt.datetime(t_minus_1.year, t_minus_1.month, t_minus_1.day, 18, 6, tzinfo=ny).astimezone(
+                _dt.timezone.utc
+            ),
+        )
+
+        # At 20:05 ET with 10¢ spread (> 8¢ cap before 21:00 ET) -> WAITING_FOR_EDGE
+        t1_2005_utc = _dt.datetime(t_minus_1.year, t_minus_1.month, t_minus_1.day, 20, 5, tzinfo=ny).astimezone(
+            _dt.timezone.utc
+        )
+        res_wide = ap.run_once_sync(ignore_time_window=False, now_utc=t1_2005_utc, trigger_source="SCHEDULER")
+        assert res_wide["timeframes"]["daily"]["action"] == "WAITING_FOR_EDGE"
+
+        # Tighten spread to 4¢ at 20:06 ET -> executes 60% Tranche 1 ($30 cap out of $50) and sets TRANCHE_1_OPEN!
+        ctrl_tue["spread_cents"] = 4
+        t1_2006_utc = _dt.datetime(t_minus_1.year, t_minus_1.month, t_minus_1.day, 20, 6, tzinfo=ny).astimezone(
+            _dt.timezone.utc
+        )
+        res_t1 = ap.run_once_sync(ignore_time_window=False, now_utc=t1_2006_utc, trigger_source="SCHEDULER")
+        d_t1 = res_t1["timeframes"]["daily"]
+        assert d_t1["action"] == "ORDER_PLACED"
+        assert d_t1["tranche_code"] == "T1"
+        assert d_t1["tranche_label"] == "T1 (60%)"
+        assert d_t1["tranche_stage"] == "TRANCHE_1_OPEN"
+        assert 15.0 < d_t1["total_cost_usd"] <= 30.00
+
+        # 3) Budget < $18 (`max_budget_usd = 15.0`) -> executes 100% single tranche T1_FULL (CYCLE_COMPLETE)
+        assert c.delete(f"/api/reports/daily/{d_t1['report_id']}").status_code == 200
+        c.post("/api/autopilot/config", json={"max_budget_usd": 15.0})
+        res_small = ap.run_once_sync(ignore_time_window=False, now_utc=t1_2006_utc, trigger_source="SCHEDULER")
+        d_small = res_small["timeframes"]["daily"]
+        assert d_small["action"] == "ORDER_PLACED"
+        assert d_small["tranche_code"] == "T1_FULL"
+        assert d_small["tranche_stage"] == "CYCLE_COMPLETE"
+        assert 0.0 < d_small["total_cost_usd"] <= 15.00
+
+
+def test_phase2_asian_counter_trend_gift_boost_executes_100pct_t1_full(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """
+    Phase 2 Test 3 (Section 3.1 — Counter-Trend Gift Boost):
+    - When `NO_POSITION` in active window `20:00 ET T-1 .. 15:45 ET T` and gold retraces against the signal
+      by at least `0.25 ATR` (`favorable_move_atr <= -0.25`), AutoPilot immediately deploys `100%` of
+      `effective_budget_usd` as `T1_FULL (100% · Gift Boost)` (`CYCLE_COMPLETE`).
+    """
+    import datetime as _dt
+    from zoneinfo import ZoneInfo as _ZI
+
+    ny = _ZI("America/New_York")
+    app = create_app(data_dir=tmp_path / "p2_gift_boost")
+    with TestClient(app) as c:
+        ap = app.state.autopilot
+        prof, pq_path = ap._resolve_active_profile_and_parquet()
+        target_tue = "2026-12-22" if "2026-12-22" in _get_pending_daily_dates(c) else _get_pending_daily_dates(c)[0]
+        atr_14 = ap.compute_atr_14d(prof["id"], pq_path, target_date=target_tue)
+
+        ar = c.post(
+            "/api/auto/run",
+            json={"timeframe": "daily", "target_date": target_tue, "chain_id": "ens_ref3_aligned"},
+        ).json()
+        pred_dir = ar["predicted_dir"]
+        p0_anchor = 4340.00
+        ctrl = _make_phase2_board_controller(
+            monkeypatch,
+            app,
+            event_ticker="KXGOLDD-26DEC2217",
+            settlement_date=target_tue,
+            initial_spot=p0_anchor,
+            predicted_dir=pred_dir,
+            spread_cents=4,
+        )
+        c.post(
+            "/api/autopilot/config",
+            json={
+                "enabled": True,
+                "execution_mode": "DRY_RUN",
+                "min_consensus_level": "ANY",
+                "max_budget_usd": 50.0,
+                "consensus_sizing_enabled": False,
+                "auto_sync_sheets": False,
+            },
+        )
+        t_obj = _dt.date.fromisoformat(target_tue)
+        t_minus_1 = t_obj - _dt.timedelta(days=1)
+
+        # Lock P0 = 4340.00 at T-1 18:06 ET
+        ap.run_once_sync(
+            ignore_time_window=False,
+            now_utc=_dt.datetime(t_minus_1.year, t_minus_1.month, t_minus_1.day, 18, 6, tzinfo=ny).astimezone(
+                _dt.timezone.utc
+            ),
+        )
+
+        # Move spot 0.35 ATR AGAINST predicted_dir in Asia (`favorable_move_atr == -0.35 <= -0.25`)
+        dir_sign = 1.0 if pred_dir == "UP" else -1.0
+        ctrl["spot"] = round(p0_anchor - dir_sign * (0.35 * atr_14), 2)
+        ctrl["anchor_ask_cents"] = 44  # discounted Anchor strike near P0!
+
+        asia_2030_utc = _dt.datetime(t_minus_1.year, t_minus_1.month, t_minus_1.day, 20, 30, tzinfo=ny).astimezone(
+            _dt.timezone.utc
+        )
+        res_gift = ap.run_once_sync(ignore_time_window=False, now_utc=asia_2030_utc, trigger_source="SCHEDULER")
+        d_gift = res_gift["timeframes"]["daily"]
+        assert d_gift["action"] == "ORDER_PLACED"
+        assert d_gift["gift_boost_triggered"] is True
+        assert d_gift["tranche_code"] == "T1_FULL"
+        assert d_gift["tranche_stage"] == "CYCLE_COMPLETE"
+        assert d_gift["favorable_move_atr"] <= -0.25
+        # Deployed full 100% basket (> 60% $30 cap, up to $50 cap!)
+        assert 35.0 <= d_gift["total_cost_usd"] <= 50.00
+
+        # Next tick in London/COMEX must skip because cycle is already CYCLE_COMPLETE
+        comex_0840_utc = _dt.datetime(t_obj.year, t_obj.month, t_obj.day, 8, 40, tzinfo=ny).astimezone(
+            _dt.timezone.utc
+        )
+        res_next = ap.run_once_sync(ignore_time_window=False, now_utc=comex_0840_utc, trigger_source="SCHEDULER")
+        assert res_next["timeframes"]["daily"]["action"] == "IDEMPOTENT_SKIP"
+
+
+def test_phase2_tranche2_40pct_london_judas_swing_pullback_and_6c_discount(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """
+    Phase 2 Test 4 (Section 3.3 — London Judas Swing 02:30..04:30 ET):
+    - After `T1 (60%)` opens at `20:10 ET` `T-1`, `23:00 ET` waits (`WAITING_FOR_T2_WINDOW`),
+      `03:00 ET` without pullback (`favorable_move_atr = +0.25 > 0.10` and Ask drop `< 6¢`) waits
+      (`WAITING_T2_JUDAS_PULLBACK`), and `03:20 ET` with `>= 6¢` T1 Anchor Ask discount fires
+      linked **`T2 (40%)`** (`CYCLE_COMPLETE`) with `cost(T1) + cost(T2) <= $50.00`!
+    """
+    import datetime as _dt
+    from zoneinfo import ZoneInfo as _ZI
+
+    ny = _ZI("America/New_York")
+    app_lon = create_app(data_dir=tmp_path / "p2_london_t2")
+    with TestClient(app_lon) as c_lon:
+        ap = app_lon.state.autopilot
+        prof, pq_path = ap._resolve_active_profile_and_parquet()
+        target_tue = "2026-12-22" if "2026-12-22" in _get_pending_daily_dates(c_lon) else _get_pending_daily_dates(c_lon)[0]
+        atr_14 = ap.compute_atr_14d(prof["id"], pq_path, target_date=target_tue)
+        ar = c_lon.post(
+            "/api/auto/run",
+            json={"timeframe": "daily", "target_date": target_tue, "chain_id": "ens_ref3_aligned"},
+        ).json()
+        pred_dir = ar["predicted_dir"]
+        dir_sign = 1.0 if pred_dir == "UP" else -1.0
+        p0_anchor = 4330.00
+
+        ctrl = _make_phase2_board_controller(
+            monkeypatch,
+            app_lon,
+            event_ticker="KXGOLDD-26DEC2217",
+            settlement_date=target_tue,
+            initial_spot=p0_anchor,
+            predicted_dir=pred_dir,
+            spread_cents=4,
+        )
+        ctrl["anchor_ask_cents"] = 50
+        c_lon.post(
+            "/api/autopilot/config",
+            json={
+                "enabled": True,
+                "execution_mode": "DRY_RUN",
+                "min_consensus_level": "ANY",
+                "max_budget_usd": 50.0,
+                "consensus_sizing_enabled": False,
+                "auto_sync_sheets": False,
+            },
+        )
+        t_obj = _dt.date.fromisoformat(target_tue)
+        t_minus_1 = t_obj - _dt.timedelta(days=1)
+
+        # Lock P0 at 18:06 ET and execute T1 (60%) at 20:10 ET
+        ap.run_once_sync(
+            ignore_time_window=False,
+            now_utc=_dt.datetime(t_minus_1.year, t_minus_1.month, t_minus_1.day, 18, 6, tzinfo=ny).astimezone(
+                _dt.timezone.utc
+            ),
+        )
+        r_t1 = ap.run_once_sync(
+            ignore_time_window=False,
+            now_utc=_dt.datetime(t_minus_1.year, t_minus_1.month, t_minus_1.day, 20, 10, tzinfo=ny).astimezone(
+                _dt.timezone.utc
+            ),
+        )["timeframes"]["daily"]
+        assert r_t1["action"] == "ORDER_PLACED"
+        assert r_t1["tranche_code"] == "T1"
+        assert r_t1["tranche_stage"] == "TRANCHE_1_OPEN"
+        t1_cost = r_t1["total_cost_usd"]
+        assert 0 < t1_cost <= 30.00
+
+        # At 23:00 ET T-1 (outside London & COMEX) -> WAITING_FOR_T2_WINDOW
+        r_2300 = ap.run_once_sync(
+            ignore_time_window=False,
+            now_utc=_dt.datetime(t_minus_1.year, t_minus_1.month, t_minus_1.day, 23, 0, tzinfo=ny).astimezone(
+                _dt.timezone.utc
+            ),
+        )["timeframes"]["daily"]
+        assert r_2300["action"] == "WAITING_FOR_T2_WINDOW"
+
+        # At 03:00 ET London with +0.25 ATR move and no 6¢ Ask discount -> WAITING_T2_JUDAS_PULLBACK
+        ctrl["spot"] = round(p0_anchor + dir_sign * (0.25 * atr_14), 2)
+        ctrl["anchor_ask_cents"] = 48  # only 2¢ drop vs 50¢ entry (< 6¢)
+        r_0300 = ap.run_once_sync(
+            ignore_time_window=False,
+            now_utc=_dt.datetime(t_obj.year, t_obj.month, t_obj.day, 3, 0, tzinfo=ny).astimezone(_dt.timezone.utc),
+        )["timeframes"]["daily"]
+        assert r_0300["action"] == "WAITING_T2_JUDAS_PULLBACK"
+
+        # At 03:20 ET London Judas pullback: Anchor Ask drops 7¢ (`50¢ -> 43¢` inside 42..62¢) -> fires T2 (40%)!
+        ctrl["anchor_ask_cents"] = 43
+        r_0320 = ap.run_once_sync(
+            ignore_time_window=False,
+            now_utc=_dt.datetime(t_obj.year, t_obj.month, t_obj.day, 3, 20, tzinfo=ny).astimezone(_dt.timezone.utc),
+        )["timeframes"]["daily"]
+        assert r_0320["action"] == "ORDER_PLACED"
+        assert r_0320["tranche_code"] == "T2"
+        assert r_0320["tranche_label"] == "T2 (40%)"
+        assert r_0320["tranche_stage"] == "CYCLE_COMPLETE"
+        t2_cost = r_0320["total_cost_usd"]
+        assert 0 < t2_cost <= 20.00
+        assert round(t1_cost + t2_cost, 2) <= 50.00
+
+        reps_lon = c_lon.get("/api/reports/daily").json()["reports"]
+        assert len(reps_lon) == 2
+        t2_rec = next(r for r in reps_lon if r["tranche_code"] == "T2")
+        t1_rec = next(r for r in reps_lon if r["tranche_code"] == "T1")
+        assert t2_rec["parent_report_id"] == t1_rec["report_id"]
+        assert t2_rec["idempotency_key"].endswith(":T2")
+        assert t1_rec["linked_t2_report_id"] == t2_rec["report_id"]
+        assert t1_rec["tranche_stage"] == "CYCLE_COMPLETE"
+
+
+def test_phase2_tranche2_40pct_comex_0835_and_near_p0_ev_rule_with_hard_budget_cap(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """
+    Phase 2 Test 5 (Section 3.3 — COMEX 08:35..15:45 ET):
+    - After `T1 (60%)` opens at `20:10 ET` `T-1`, at `08:35 ET` COMEX open with `favorable_move_atr = +0.22 <= 0.35`
+      (and also in the `0.35 < favorable_move_atr <= 0.60` zone when a valid strike near `$P_0$` has `EV/$ >= 15%`),
+      fires linked **`T2 (40%)`** (`CYCLE_COMPLETE`) with `cost(T1) + cost(T2) <= $50.00`!
+    """
+    import datetime as _dt
+    from zoneinfo import ZoneInfo as _ZI
+
+    ny = _ZI("America/New_York")
+    app_cmx = create_app(data_dir=tmp_path / "p2_comex_t2")
+    with TestClient(app_cmx) as c_cmx:
+        ap2 = app_cmx.state.autopilot
+        prof, pq_path = ap2._resolve_active_profile_and_parquet()
+        target_tue = "2026-12-22" if "2026-12-22" in _get_pending_daily_dates(c_cmx) else _get_pending_daily_dates(c_cmx)[0]
+        atr_14 = ap2.compute_atr_14d(prof["id"], pq_path, target_date=target_tue)
+        ar = c_cmx.post(
+            "/api/auto/run",
+            json={"timeframe": "daily", "target_date": target_tue, "chain_id": "ens_ref3_aligned"},
+        ).json()
+        pred_dir = ar["predicted_dir"]
+        dir_sign = 1.0 if pred_dir == "UP" else -1.0
+        p0_anchor = 4330.00
+        t_obj = _dt.date.fromisoformat(target_tue)
+        t_minus_1 = t_obj - _dt.timedelta(days=1)
+
+        ctrl2 = _make_phase2_board_controller(
+            monkeypatch,
+            app_cmx,
+            event_ticker="KXGOLDD-26DEC2217",
+            settlement_date=target_tue,
+            initial_spot=p0_anchor,
+            predicted_dir=pred_dir,
+            spread_cents=4,
+        )
+        c_cmx.post(
+            "/api/autopilot/config",
+            json={
+                "enabled": True,
+                "execution_mode": "DRY_RUN",
+                "min_consensus_level": "ANY",
+                "max_budget_usd": 50.0,
+                "consensus_sizing_enabled": False,
+                "auto_sync_sheets": False,
+            },
+        )
+        ap2.run_once_sync(
+            ignore_time_window=False,
+            now_utc=_dt.datetime(t_minus_1.year, t_minus_1.month, t_minus_1.day, 18, 6, tzinfo=ny).astimezone(
+                _dt.timezone.utc
+            ),
+        )
+        r_t1_b = ap2.run_once_sync(
+            ignore_time_window=False,
+            now_utc=_dt.datetime(t_minus_1.year, t_minus_1.month, t_minus_1.day, 20, 10, tzinfo=ny).astimezone(
+                _dt.timezone.utc
+            ),
+        )["timeframes"]["daily"]
+        assert r_t1_b["tranche_stage"] == "TRANCHE_1_OPEN"
+
+        # Case 1: At 08:35 ET COMEX with favorable_move_atr = +0.22 (<= 0.35) -> fires T2 (40%)!
+        ctrl2["spot"] = round(p0_anchor + dir_sign * (0.22 * atr_14), 2)
+        r_0835 = ap2.run_once_sync(
+            ignore_time_window=False,
+            now_utc=_dt.datetime(t_obj.year, t_obj.month, t_obj.day, 8, 35, tzinfo=ny).astimezone(_dt.timezone.utc),
+        )["timeframes"]["daily"]
+        assert r_0835["action"] == "ORDER_PLACED"
+        assert r_0835["tranche_code"] == "T2"
+        assert r_0835["tranche_stage"] == "CYCLE_COMPLETE"
+        assert round(r_t1_b["total_cost_usd"] + r_0835["total_cost_usd"], 2) <= 50.00
+
+        # Case 2: Delete T2 test record (which unlocks T1 back to TRANCHE_1_OPEN) and test 0.35..0.60 near-P0 EV/$>=15% rule!
+        assert c_cmx.delete(f"/api/reports/daily/{r_0835['report_id']}").status_code == 200
+        ctrl2["spot"] = round(p0_anchor + dir_sign * (0.48 * atr_14), 2)
+        r_0900 = ap2.run_once_sync(
+            ignore_time_window=False,
+            now_utc=_dt.datetime(t_obj.year, t_obj.month, t_obj.day, 9, 0, tzinfo=ny).astimezone(_dt.timezone.utc),
+        )["timeframes"]["daily"]
+        assert r_0900["action"] == "ORDER_PLACED"
+        assert r_0900["tranche_code"] == "T2"
+        assert r_0900["tranche_stage"] == "CYCLE_COMPLETE"
+        assert round(r_t1_b["total_cost_usd"] + r_0900["total_cost_usd"], 2) <= 50.00
+
+
+def test_phase2_anti_chase_atr_guard_blocks_0835_above_060_hysteresis_045_and_1545_lock(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """
+    Phase 2 Test 6 (Section 3.4 — Anti-Chase ATR Guard):
+    - At `08:35 ET`, if `favorable_move_atr > 0.60` (e.g. `+0.75 ATR` after a big London move),
+      ANY new entry (both T1 and T2) is strictly blocked (`WAITING_PULLBACK_ANTI_CHASE`, 0 orders placed).
+    - Hysteresis latch: easing to `+0.52 ATR` (`> 0.45`) stays blocked; pulling back to `+0.40 ATR` (`<= 0.45`)
+      unlocks entry; failing to pull back by `15:45 ET` locks `SKIPPED_ANTI_CHASE` / `T2_SKIPPED_ANTI_CHASE`.
+    """
+    import datetime as _dt
+    from zoneinfo import ZoneInfo as _ZI
+
+    ny = _ZI("America/New_York")
+
+    # ---- Subcase A: NO_POSITION blocked at 08:35 ET (+0.75 ATR) -> stays blocked at +0.52 -> locks SKIPPED_ANTI_CHASE after 15:45 ET ----
+    app_a = create_app(data_dir=tmp_path / "p2_antichase_nopos")
+    with TestClient(app_a) as c_a:
+        ap = app_a.state.autopilot
+        prof, pq_path = ap._resolve_active_profile_and_parquet()
+        target_tue = "2026-12-22" if "2026-12-22" in _get_pending_daily_dates(c_a) else _get_pending_daily_dates(c_a)[0]
+        atr_14 = ap.compute_atr_14d(prof["id"], pq_path, target_date=target_tue)
+        ar = c_a.post(
+            "/api/auto/run",
+            json={"timeframe": "daily", "target_date": target_tue, "chain_id": "ens_ref3_aligned"},
+        ).json()
+        pred_dir = ar["predicted_dir"]
+        dir_sign = 1.0 if pred_dir == "UP" else -1.0
+        p0_anchor = 4330.00
+
+        ctrl = _make_phase2_board_controller(
+            monkeypatch,
+            app_a,
+            event_ticker="KXGOLDD-26DEC2217",
+            settlement_date=target_tue,
+            initial_spot=p0_anchor,
+            predicted_dir=pred_dir,
+            spread_cents=4,
+        )
+        c_a.post(
+            "/api/autopilot/config",
+            json={
+                "enabled": True,
+                "execution_mode": "DRY_RUN",
+                "min_consensus_level": "ANY",
+                "max_budget_usd": 50.0,
+                "consensus_sizing_enabled": False,
+                "auto_sync_sheets": False,
+            },
+        )
+        t_obj = _dt.date.fromisoformat(target_tue)
+        t_minus_1 = t_obj - _dt.timedelta(days=1)
+
+        # Lock P0 = 4330 at T-1 18:06 ET
+        ap.run_once_sync(
+            ignore_time_window=False,
+            now_utc=_dt.datetime(t_minus_1.year, t_minus_1.month, t_minus_1.day, 18, 6, tzinfo=ny).astimezone(
+                _dt.timezone.utc
+            ),
+        )
+
+        # London runs +0.75 ATR before 08:35 ET NY open!
+        ctrl["spot"] = round(p0_anchor + dir_sign * (0.75 * atr_14), 2)
+        r_0835 = ap.run_once_sync(
+            ignore_time_window=False,
+            now_utc=_dt.datetime(t_obj.year, t_obj.month, t_obj.day, 8, 35, tzinfo=ny).astimezone(_dt.timezone.utc),
+        )["timeframes"]["daily"]
+        assert r_0835["action"] == "WAITING_PULLBACK_ANTI_CHASE"
+        assert len(app_a.state.kalshi_manager._load_paper_trades()) == 0
+
+        # At 10:15 ET spot eases slightly to +0.52 ATR (still > 0.45 pullback threshold!) -> STILL BLOCKED!
+        ctrl["spot"] = round(p0_anchor + dir_sign * (0.52 * atr_14), 2)
+        r_1015 = ap.run_once_sync(
+            ignore_time_window=False,
+            now_utc=_dt.datetime(t_obj.year, t_obj.month, t_obj.day, 10, 15, tzinfo=ny).astimezone(_dt.timezone.utc),
+        )["timeframes"]["daily"]
+        assert r_1015["action"] == "WAITING_PULLBACK_ANTI_CHASE"
+        assert len(app_a.state.kalshi_manager._load_paper_trades()) == 0
+
+        # After 15:45 ET cutoff (15:50 ET) with no pullback -> finalized & locked as SKIPPED_ANTI_CHASE!
+        ap.run_once_sync(
+            ignore_time_window=False,
+            now_utc=_dt.datetime(t_obj.year, t_obj.month, t_obj.day, 15, 50, tzinfo=ny).astimezone(_dt.timezone.utc),
+        )
+        rep_final = c_a.get("/api/reports/daily").json()["reports"][0]
+        assert rep_final["status"] == "SKIPPED_ANTI_CHASE"
+        assert rep_final["is_locked_final"] is True
+
+    # ---- Subcase B: TRANCHE_1_OPEN blocked at 08:35 ET (+0.72 ATR) -> pulls back to +0.34 ATR at 11:00 ET -> T2 executes! ----
+    app_b = create_app(data_dir=tmp_path / "p2_antichase_pullback_t2")
+    with TestClient(app_b) as c_b:
+        ap2 = app_b.state.autopilot
+        ctrl2 = _make_phase2_board_controller(
+            monkeypatch,
+            app_b,
+            event_ticker="KXGOLDD-26DEC2217",
+            settlement_date=target_tue,
+            initial_spot=p0_anchor,
+            predicted_dir=pred_dir,
+            spread_cents=4,
+        )
+        c_b.post(
+            "/api/autopilot/config",
+            json={
+                "enabled": True,
+                "execution_mode": "DRY_RUN",
+                "min_consensus_level": "ANY",
+                "max_budget_usd": 50.0,
+                "consensus_sizing_enabled": False,
+                "auto_sync_sheets": False,
+            },
+        )
+        ap2.run_once_sync(
+            ignore_time_window=False,
+            now_utc=_dt.datetime(t_minus_1.year, t_minus_1.month, t_minus_1.day, 18, 6, tzinfo=ny).astimezone(
+                _dt.timezone.utc
+            ),
+        )
+        # Enter T1 (60%) at 20:10 ET T-1
+        r_t1 = ap2.run_once_sync(
+            ignore_time_window=False,
+            now_utc=_dt.datetime(t_minus_1.year, t_minus_1.month, t_minus_1.day, 20, 10, tzinfo=ny).astimezone(
+                _dt.timezone.utc
+            ),
+        )["timeframes"]["daily"]
+        assert r_t1["tranche_stage"] == "TRANCHE_1_OPEN"
+
+        # 08:35 ET: +0.72 ATR -> T2 blocked by Anti-Chase (`WAITING_PULLBACK_ANTI_CHASE`) while T1 stays OPEN!
+        ctrl2["spot"] = round(p0_anchor + dir_sign * (0.72 * atr_14), 2)
+        r_t2_blk = ap2.run_once_sync(
+            ignore_time_window=False,
+            now_utc=_dt.datetime(t_obj.year, t_obj.month, t_obj.day, 8, 35, tzinfo=ny).astimezone(_dt.timezone.utc),
+        )["timeframes"]["daily"]
+        assert r_t2_blk["action"] == "WAITING_PULLBACK_ANTI_CHASE"
+
+        # 11:00 ET: gold pulls back to +0.34 ATR (<= 0.45 pullback threshold!) -> T2 (40%) executes!
+        ctrl2["spot"] = round(p0_anchor + dir_sign * (0.34 * atr_14), 2)
+        r_t2_ok = ap2.run_once_sync(
+            ignore_time_window=False,
+            now_utc=_dt.datetime(t_obj.year, t_obj.month, t_obj.day, 11, 0, tzinfo=ny).astimezone(_dt.timezone.utc),
+        )["timeframes"]["daily"]
+        assert r_t2_ok["action"] == "ORDER_PLACED"
+        assert r_t2_ok["tranche_code"] == "T2"
+        assert r_t2_ok["tranche_stage"] == "CYCLE_COMPLETE"
+
+
+def test_phase2_live_two_tranche_freeroll_sell_non_collision(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """
+    Phase 2 Test 7 (Section 4 — Non-Colliding Free-Roll Sell Safety Across 2 LIVE Tranches):
+    - Tranche 1 (`60%`) buys `K_ANCHOR` in LIVE mode and places a resting Free-Roll sell order covering T1's cost.
+    - Tranche 2 (`40%`) later buys MORE contracts of the SAME `K_ANCHOR` strike in LIVE mode:
+      * T2's Free-Roll sell count is calculated strictly from **T2's own filled cost** (not T1+T2),
+      * T2 queries `kalshi_position_count - count_live_resting_sell_contracts` (`free_inventory`) so T1's
+        resting Free-Roll sell order does NOT block or collide with T2's Free-Roll sell order,
+      * AND if external resting sells reduce `free_inventory`, T2's sell count is capped to `free_inventory`
+        so total resting sell contracts NEVER exceed total live position contracts!
+    """
+    from cryptography.hazmat.primitives.asymmetric import rsa
+    from cryptography.hazmat.primitives import serialization
+
+    priv_key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+    pem_str = priv_key.private_bytes(
+        encoding=serialization.Encoding.PEM,
+        format=serialization.PrivateFormat.PKCS8,
+        encryption_algorithm=serialization.NoEncryption(),
+    ).decode("utf-8")
+
+    app = create_app(data_dir=tmp_path / "p2_live_freeroll")
+    km = app.state.kalshi_manager
+    km.save_config_and_test(
+        api_key_id="p2-live-key-id01",
+        private_key_pem=pem_str,
+        env="prod",
+        max_order_usd=100.0,
+        max_daily_exposure_usd=200.0,
+        test_connection=False,
+    )
+
+    live_positions: Dict[str, int] = {}
+    resting_sell_orders: List[Dict[str, Any]] = []
+    placed_sell_payloads: List[Dict[str, Any]] = []
+    seq = {"n": 0}
+
+    def _mock_kalshi_live(
+        method: str,
+        endpoint_path: str,
+        params=None,
+        json_body=None,
+        authenticated: bool = False,
+        env_override=None,
+        timeout_override=None,
+    ):
+        if method == "GET" and endpoint_path == "/portfolio/positions":
+            tkr_f = (params or {}).get("ticker")
+            items = []
+            for k_tkr, qty in live_positions.items():
+                if (not tkr_f or k_tkr == tkr_f) and qty > 0:
+                    items.append({"ticker": k_tkr, "position_fp": f"{qty:.2f}"})
+            return {"market_positions": items}
+
+        if method == "GET" and endpoint_path == "/portfolio/orders":
+            tkr_f = (params or {}).get("ticker")
+            items = [o for o in resting_sell_orders if (not tkr_f or o["ticker"] == tkr_f)]
+            return {"orders": items}
+
+        if method == "POST" and endpoint_path == "/portfolio/events/orders":
+            seq["n"] += 1
+            oid = f"live-ord-{seq['n']}"
+            tkr = json_body["ticker"]
+            cnt = int(json_body["count"])
+            is_sell = bool(json_body.get("reduce_only")) or json_body.get("side") == "ask"
+            if not is_sell:
+                # Immediate fill on buy
+                live_positions[tkr] = live_positions.get(tkr, 0) + cnt
+                return {
+                    "order": {
+                        "order_id": oid,
+                        "status": "executed",
+                        "fill_count_fp": f"{cnt:.2f}",
+                        "remaining_count_fp": "0.00",
+                    }
+                }
+            else:
+                placed_sell_payloads.append(dict(json_body))
+                resting_sell_orders.append(
+                    {
+                        "order_id": oid,
+                        "ticker": tkr,
+                        "action": "sell",
+                        "side": "YES",
+                        "reduce_only": True,
+                        "remaining_count_fp": f"{cnt:.2f}",
+                    }
+                )
+                return {
+                    "order": {
+                        "order_id": oid,
+                        "status": "resting",
+                        "fill_count_fp": "0.00",
+                        "remaining_count_fp": f"{cnt:.2f}",
+                    }
+                }
+        return {}
+
+    monkeypatch.setattr(km, "_request_kalshi", _mock_kalshi_live)
+
+    anchor_tkr = "KXGOLDD-26DEC2217-T4330.00"
+    accel_tkr = "KXGOLDD-26DEC2217-T4340.00"
+
+    # 1) Execute Tranche 1 (60% -> ~$30): 36x Anchor @ 50¢ ($18.63) + 38x Accel @ 28¢ ($11.18) = $29.81
+    t1_res = km.execute_strategy4_basket(
+        mode="live",
+        legs=[
+            {"role": "safe_anchor", "ticker": anchor_tkr, "side": "YES", "count": 36, "price_cents": 50, "bid_cents": 49, "fair_cents": 78.0},
+            {"role": "accelerator", "ticker": accel_tkr, "side": "YES", "count": 38, "price_cents": 28, "bid_cents": 27, "fair_cents": 52.0},
+        ],
+        confirm_live=True,
+        idem_seed="daily:2026-12-22:KXGOLDD-26DEC2217:LIVE",
+        auto_tp_enabled=True,
+        maker_first_enabled=False,
+        max_budget_cap_usd=30.0,
+    )
+    t1_anchor_tp = t1_res["results"][0]["auto_tp_order"]
+    assert t1_anchor_tp is not None
+    t1_freeroll_cnt = t1_anchor_tp["filled_contracts_covered"]
+    # T1 total cost is ~$29.81; at TP1=78¢ (~$0.777 net), ceil(29.81 / 0.777) == 39 -> capped to T1 filled 36 (or <36 if lower cost)
+    assert 1 <= t1_freeroll_cnt <= 36
+    assert live_positions[anchor_tkr] == 36
+    assert km.count_live_resting_sell_contracts(anchor_tkr, "YES") == t1_freeroll_cnt
+
+    # 2) Execute Tranche 2 (40% -> ~$20) on the EXACT SAME strikes:
+    #    24x Anchor @ 48¢ ($11.93) + 25x Accel @ 26¢ ($6.84) = $18.77 T2 cost
+    t2_res = km.execute_strategy4_basket(
+        mode="live",
+        legs=[
+            {"role": "safe_anchor", "ticker": anchor_tkr, "side": "YES", "count": 24, "price_cents": 48, "bid_cents": 47, "fair_cents": 78.0},
+            {"role": "accelerator", "ticker": accel_tkr, "side": "YES", "count": 25, "price_cents": 26, "bid_cents": 25, "fair_cents": 52.0},
+        ],
+        confirm_live=True,
+        idem_seed="daily:2026-12-22:KXGOLDD-26DEC2217:LIVE:T2",
+        auto_tp_enabled=True,
+        maker_first_enabled=False,
+        max_budget_cap_usd=20.0,
+    )
+    assert t2_res["total_filled_basket_cost_usd"] == pytest.approx(18.77, abs=0.25)
+    t2_anchor_tp = t2_res["results"][0]["auto_tp_order"]
+    assert t2_anchor_tp is not None
+    # Live position on anchor_tkr is now 36 + 24 = 60, existing resting sell from T1 was 36 -> free_inventory == 24!
+    assert t2_anchor_tp["kalshi_position_count"] == 60
+    assert t2_anchor_tp["existing_resting_sell_count"] == t1_freeroll_cnt
+    assert t2_anchor_tp["free_inventory_count"] == 60 - t1_freeroll_cnt
+    # T2 Free-Roll covers ONLY T2's ~$18.77 cost at 78¢ -> ceil(18.77 / 0.777) == 25 -> capped to T2's 24 contracts!
+    t2_freeroll_cnt = t2_anchor_tp["filled_contracts_covered"]
+    assert t2_freeroll_cnt == 24
+    # Total resting sells across T1 + T2 on anchor_tkr NEVER exceed total live position (60)!
+    assert km.count_live_resting_sell_contracts(anchor_tkr, "YES") == t1_freeroll_cnt + t2_freeroll_cnt <= live_positions[anchor_tkr]
+
+    # 3) Verify strict cap if free_inventory is smaller than requested sell count (e.g. 60 pos, 55 already resting -> max 5 allowed)
+    capped_tp = km.place_fill_gated_sell_order(
+        mode="live",
+        ticker=anchor_tkr,
+        side="YES",
+        confirmed_filled_count=20,
+        requested_sell_count=15,
+        tp_price_cents=78,
+        existing_resting_sell_override=55,
+        kalshi_position_count_override=60,
+    )
+    assert capped_tp is not None
+    assert capped_tp["filled_contracts_covered"] == 5
+

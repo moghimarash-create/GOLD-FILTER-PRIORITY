@@ -324,7 +324,15 @@ def compute_strategy4_exit_plan(
             ),
         )
         existing_sell = max(0, int(lg.get("existing_resting_sell_count") or 0))
-        avail_to_sell = max(0, filled_cnt - existing_sell)
+        raw_kalshi_pos = lg.get("kalshi_position_count")
+        if raw_kalshi_pos is not None:
+            kalshi_pos_cnt: Optional[int] = max(0, int(raw_kalshi_pos))
+            free_inventory = max(0, kalshi_pos_cnt - existing_sell)
+            avail_to_sell = min(filled_cnt, free_inventory)
+        else:
+            kalshi_pos_cnt = None
+            free_inventory = max(0, filled_cnt - existing_sell)
+            avail_to_sell = free_inventory
         entry_c = int(
             round(
                 float(
@@ -360,7 +368,7 @@ def compute_strategy4_exit_plan(
                     )
                     freeroll_target = max(1, min(filled_cnt, raw_needed))
                     order_sell_cnt = min(avail_to_sell, freeroll_target)
-                    runner_cnt = max(0, filled_cnt - freeroll_target)
+                    runner_cnt = max(0, filled_cnt - order_sell_cnt)
                     exit_strategy = (
                         "FREEROLL_PARTIAL_AND_RUNNER" if runner_cnt > 0 else "FREEROLL_FULL_LEG1"
                     )
@@ -372,7 +380,7 @@ def compute_strategy4_exit_plan(
                 tp_cents = int(cand_tp2)
                 if filled_cnt >= 1:
                     order_sell_cnt = avail_to_sell
-                    runner_cnt = 0
+                    runner_cnt = max(0, filled_cnt - order_sell_cnt)
                 exit_strategy = "CONVEX_CEILING_88C"
         else:  # convex_runner
             if runner_tp_cents is not None and int(runner_tp_cents) >= 90:
@@ -381,7 +389,7 @@ def compute_strategy4_exit_plan(
                     tp_cents = cand_tp3
                     if filled_cnt >= 1:
                         order_sell_cnt = avail_to_sell
-                        runner_cnt = 0
+                        runner_cnt = max(0, filled_cnt - order_sell_cnt)
                     exit_strategy = f"RUNNER_CEILING_{cand_tp3}C"
             else:
                 tp_cents = None
@@ -393,7 +401,9 @@ def compute_strategy4_exit_plan(
             {
                 "role": role,
                 "filled_count": filled_cnt,
+                "kalshi_position_count": kalshi_pos_cnt,
                 "existing_resting_sell_count": existing_sell,
+                "free_inventory_count": free_inventory,
                 "available_to_sell": avail_to_sell,
                 "auto_tp_cents": tp_cents,
                 "freeroll_sell_count": freeroll_target if role in ("safe_anchor", "anchor_atm") else order_sell_cnt,
@@ -1027,6 +1037,7 @@ class KalshiTradingManager:
         json_body: Optional[Dict[str, Any]] = None,
         authenticated: bool = False,
         env_override: Optional[str] = None,
+        timeout_override: Optional[float] = None,
     ) -> Dict[str, Any]:
         """
         Execute an HTTP request against Kalshi Trade API v2 with automatic primary -> fallback retry
@@ -1061,14 +1072,18 @@ class KalshiTradingManager:
                 headers["KALSHI-ACCESS-TIMESTAMP"] = timestamp_ms
                 headers["KALSHI-ACCESS-SIGNATURE"] = sig_b64
 
+            req_kwargs: Dict[str, Any] = {
+                "method": method.upper(),
+                "url": full_url,
+                "params": params,
+                "json": json_body,
+                "headers": headers,
+            }
+            if timeout_override is not None and timeout_override > 0:
+                req_kwargs["timeout"] = float(timeout_override)
+
             try:
-                resp = self._http.request(
-                    method=method.upper(),
-                    url=full_url,
-                    params=params,
-                    json=json_body,
-                    headers=headers,
-                )
+                resp = self._http.request(**req_kwargs)
             except httpx.RequestError as exc:
                 last_network_exc = exc
                 continue
@@ -1336,6 +1351,114 @@ class KalshiTradingManager:
             return round(best[0], 2)
         return None
 
+    def fetch_event_session_open_implied_spot(
+        self,
+        *,
+        series_ticker: str,
+        event_ticker: str,
+        target_date: str,
+        markets: Optional[List[Dict[str, Any]]] = None,
+        timeout_sec: float = 3.0,
+    ) -> Optional[float]:
+        """
+        Recover the `T-1 18:00 ET` evening gold session opening implied spot (`50¢` crossing)
+        from Kalshi Trade API v2 public event candlesticks (`GET /series/{series}/events/{event}/candlesticks`)
+        with a strict 3-second timeout. Returns `None` on timeout or any error without ever raising.
+        """
+        clean_series = (series_ticker or "KXGOLDD").strip().upper()
+        clean_event = (event_ticker or "").strip().upper()
+        if not clean_series or not clean_event or not target_date:
+            return None
+        try:
+            t_date = datetime.date.fromisoformat(str(target_date).strip())
+            t_minus_1 = t_date - datetime.timedelta(days=1)
+            open_1800_et = datetime.datetime(
+                t_minus_1.year, t_minus_1.month, t_minus_1.day, 18, 0, 0, tzinfo=NY_TZ
+            )
+            start_ts = int(open_1800_et.timestamp())
+            end_ts = start_ts + 3600
+
+            if "_cached_public_get" in self.__dict__ and "_request_kalshi" not in self.__dict__:
+                raw = self._cached_public_get(
+                    cache_key=f"candlesticks:{clean_event}:{start_ts}",
+                    endpoint_path=f"/series/{clean_series}/events/{clean_event}/candlesticks",
+                    params={"start_ts": start_ts, "end_ts": end_ts, "period_interval": 60},
+                    force_refresh=True,
+                )
+            else:
+                raw = self._request_kalshi(
+                    method="GET",
+                    endpoint_path=f"/series/{clean_series}/events/{clean_event}/candlesticks",
+                    params={"start_ts": start_ts, "end_ts": end_ts, "period_interval": 60},
+                    authenticated=False,
+                    timeout_override=max(0.5, float(timeout_sec)),
+                )
+            if not isinstance(raw, dict):
+                return None
+
+            mkt_by_tkr: Dict[str, Dict[str, Any]] = {
+                str(m.get("ticker") or "").strip().upper(): m
+                for m in (markets or [])
+                if isinstance(m, dict) and m.get("ticker")
+            }
+
+            tickers_list = raw.get("market_tickers") or []
+            candles_matrix = raw.get("market_candlesticks") or []
+            synth_markets: List[Dict[str, Any]] = []
+
+            for tkr_raw, candle_seq in zip(tickers_list, candles_matrix):
+                tkr = str(tkr_raw or "").strip().upper()
+                if not tkr or not isinstance(candle_seq, list) or not candle_seq:
+                    continue
+                ref_m = mkt_by_tkr.get(tkr)
+                strike_type = str((ref_m or {}).get("strike_type") or "")
+                floor_strike = (ref_m or {}).get("floor_strike")
+                if floor_strike is None:
+                    m_t = re.search(r"-T(\d+(?:\.\d+)?)$", tkr)
+                    if not m_t:
+                        continue
+                    floor_strike = float(m_t.group(1))
+                    strike_type = strike_type or "greater"
+                if strike_type not in ("greater", "greater_or_equal"):
+                    continue
+
+                yb_c: Optional[float] = None
+                ya_c: Optional[float] = None
+                for c_item in candle_seq:
+                    if not isinstance(c_item, dict):
+                        continue
+                    yb_obj = c_item.get("yes_bid") if isinstance(c_item.get("yes_bid"), dict) else {}
+                    ya_obj = c_item.get("yes_ask") if isinstance(c_item.get("yes_ask"), dict) else {}
+                    cand_yb = parse_kalshi_price_to_cents(yb_obj, "open_dollars", "open")
+                    if cand_yb is None:
+                        cand_yb = parse_kalshi_price_to_cents(yb_obj, "close_dollars", "close")
+                    cand_ya = parse_kalshi_price_to_cents(ya_obj, "open_dollars", "open")
+                    if cand_ya is None:
+                        cand_ya = parse_kalshi_price_to_cents(ya_obj, "close_dollars", "close")
+                    if cand_yb is not None or cand_ya is not None:
+                        yb_c = cand_yb
+                        ya_c = cand_ya
+                        if not ((yb_c is None or yb_c <= 0.0) and (ya_c is None or ya_c >= 100.0)):
+                            break
+
+                if yb_c is None and ya_c is None:
+                    continue
+                synth_markets.append(
+                    {
+                        "ticker": tkr,
+                        "strike_type": strike_type,
+                        "floor_strike": float(floor_strike),
+                        "yes_bid_cents": yb_c,
+                        "yes_ask_cents": ya_c,
+                    }
+                )
+
+            if not synth_markets:
+                return None
+            return self._estimate_implied_spot_from_markets(synth_markets)
+        except Exception:
+            return None
+
     def fetch_orderbook(self, ticker: str, force_refresh: bool = False) -> Dict[str, Any]:
         """Fetch live orderbook depth for `ticker` (`GET /markets/{ticker}/orderbook`)."""
         clean_tkr = (ticker or "").strip()
@@ -1457,6 +1580,7 @@ class KalshiTradingManager:
         max_spread_cents: int = DEFAULT_MAX_SPREAD_CENTS,
         runner_tp_cents: Optional[int] = None,
         anchor_daily_pending_to_spot: bool = False,
+        tranche_budget_cap_usd: Optional[float] = None,
     ) -> Dict[str, Any]:
         """
         Fetch live Kalshi markets for `[daily_series, weekly_series]`, enforce strict `timeframe`
@@ -2033,6 +2157,7 @@ class KalshiTradingManager:
             max_ask_cents=int(max_ask_cents),
             max_spread_cents=int(max_spread_cents),
             runner_tp_cents=runner_tp_cents,
+            tranche_budget_cap_usd=tranche_budget_cap_usd,
         )
 
         blocked_tkr_lbl = (blocked_weekly_event or {}).get("event_ticker") or w_series
@@ -2114,6 +2239,7 @@ class KalshiTradingManager:
         max_ask_cents: int = DEFAULT_MAX_ASK_CENTS,
         max_spread_cents: int = DEFAULT_MAX_SPREAD_CENTS,
         runner_tp_cents: Optional[int] = None,
+        tranche_budget_cap_usd: Optional[float] = None,
     ) -> Dict[str, Any]:
         """
         Strategy 4: Adaptive Hybrid Consensus + Empty-Bucket Waterfall + Free-Roll Exit Selector:
@@ -2176,7 +2302,10 @@ class KalshiTradingManager:
             2,
         )
         raw_total_budget = hard_basket_cap
-        effective_budget_usd = round(min(raw_total_budget * eff_mult, hard_basket_cap), 2)
+        if tranche_budget_cap_usd is not None:
+            effective_budget_usd = round(max(0.0, min(float(tranche_budget_cap_usd), hard_basket_cap)), 2)
+        else:
+            effective_budget_usd = round(min(raw_total_budget * eff_mult, hard_basket_cap), 2)
 
         def _max_affordable_contracts(ask_cents_int: int, cap_usd: float) -> int:
             if ask_cents_int < 1 or ask_cents_int > 99 or cap_usd <= 0.0:
@@ -2900,10 +3029,10 @@ class KalshiTradingManager:
             "raw": ord_obj,
         }
 
-    def get_existing_resting_sell_count(self, ticker: str, side: str) -> int:
+    def count_live_resting_sell_contracts(self, ticker: str, side: str) -> int:
         """
         Count currently resting `sell` contracts on `(ticker, side)` so `Auto-TP / Free-Roll`
-        NEVER exceeds `confirmed_filled_count - existing_resting_sell_count`.
+        NEVER exceeds `kalshi_position_count - count_live_resting_sell_contracts`.
         """
         clean_tkr = (ticker or "").strip()
         clean_side = (side or "YES").strip().upper()
@@ -2942,6 +3071,57 @@ class KalshiTradingManager:
             if is_matching_sell:
                 total_resting_sell += rem_cnt
         return total_resting_sell
+
+    def get_existing_resting_sell_count(self, ticker: str, side: str) -> int:
+        """Alias for `count_live_resting_sell_contracts(ticker, side)`."""
+        return self.count_live_resting_sell_contracts(ticker, side)
+
+    def get_kalshi_position_count(self, ticker: str, side: str) -> Optional[int]:
+        """
+        Query unsettled live Kalshi contract inventory on `(ticker, side)` (`GET /portfolio/positions`).
+        Returns `Optional[int]`: integer `>= 0` when `market_positions` is present in response,
+        or `None` when positions endpoint is unavailable / unmocked.
+        """
+        clean_tkr = (ticker or "").strip()
+        clean_side = (side or "YES").strip().upper()
+        if not clean_tkr:
+            return None
+        try:
+            pos_raw = self._request_kalshi(
+                method="GET",
+                endpoint_path="/portfolio/positions",
+                params={"settlement_status": "unsettled", "ticker": clean_tkr, "limit": 100},
+                authenticated=True,
+            )
+        except Exception:
+            return None
+
+        if not isinstance(pos_raw, dict) or "market_positions" not in pos_raw:
+            return None
+        mps = pos_raw.get("market_positions")
+        if not isinstance(mps, list):
+            return None
+
+        total_contracts = 0
+        found_ticker = False
+        for mp in mps:
+            if not isinstance(mp, dict):
+                continue
+            mp_tkr = str(mp.get("ticker") or "").strip()
+            if mp_tkr and mp_tkr != clean_tkr:
+                continue
+            found_ticker = True
+            pos_qty = parse_fp_number(mp, "position_fp", "position")
+            if abs(pos_qty) < 1e-6:
+                continue
+            mp_side = str(mp.get("side") or ("YES" if pos_qty > 0 else "NO")).strip().upper()
+            if "side" not in mp:
+                mp_side = "YES" if pos_qty > 0 else "NO"
+            if mp_side == clean_side:
+                total_contracts += int(round(abs(pos_qty)))
+        if not found_ticker:
+            return None
+        return max(0, total_contracts)
 
     def _fetch_live_side_quotes_cents(
         self,
@@ -2995,11 +3175,14 @@ class KalshiTradingManager:
         tp_price_cents: int,
         client_order_id: Optional[str] = None,
         existing_resting_sell_override: Optional[int] = None,
+        kalshi_position_count_override: Optional[int] = None,
     ) -> Optional[Dict[str, Any]]:
         """
         Fill-Gated Sell (`Auto-TP / Free-Roll`):
           - Strictly requires `confirmed_filled_count >= 1`.
-          - Never sells more than `confirmed_filled_count - existing_resting_sell_count`.
+          - Never sells more than actual free inventory on Kalshi:
+            `kalshi_position_count - count_live_resting_sell_contracts` (or `confirmed_filled_count - existing_resting_sell`
+            when positions endpoint is unmocked), AND never more than this tranche's `confirmed_filled_count`.
           - Clamps `tp_price_cents` in `[1, 99]` (Strategy 4 already clamps <= 90/92¢).
           - Sets `reduce_only=True` (with automatic retry without `reduce_only` if a Kalshi shard rejects unknown field).
         """
@@ -3029,7 +3212,9 @@ class KalshiTradingManager:
             return {
                 "tp_price_cents": tp_int,
                 "filled_contracts_covered": allowed_i,
+                "kalshi_position_count": None,
                 "existing_resting_sell_count": 0,
+                "free_inventory_count": allowed_i,
                 "v2_payload": preview,
                 "response": None,
             }
@@ -3037,9 +3222,19 @@ class KalshiTradingManager:
         existing_sell = (
             max(0, int(existing_resting_sell_override))
             if existing_resting_sell_override is not None
-            else self.get_existing_resting_sell_count(ticker, clean_side)
+            else self.count_live_resting_sell_contracts(ticker, clean_side)
         )
-        allowed_i = max(0, min(req_i, filled_i - existing_sell))
+        pos_cnt = (
+            max(0, int(kalshi_position_count_override))
+            if kalshi_position_count_override is not None
+            else self.get_kalshi_position_count(ticker, clean_side)
+        )
+        free_inventory = (
+            max(0, pos_cnt - existing_sell)
+            if pos_cnt is not None
+            else max(0, filled_i - existing_sell)
+        )
+        allowed_i = max(0, min(req_i, filled_i, free_inventory))
         if allowed_i < 1:
             return None
 
@@ -3078,7 +3273,9 @@ class KalshiTradingManager:
         return {
             "tp_price_cents": tp_int,
             "filled_contracts_covered": allowed_i,
+            "kalshi_position_count": pos_cnt,
             "existing_resting_sell_count": existing_sell,
+            "free_inventory_count": free_inventory,
             "v2_payload": tp_payload,
             "response": tp_resp,
         }
@@ -3304,6 +3501,7 @@ class KalshiTradingManager:
                     requested_sell_count=req_tp_cnt,
                     tp_price_cents=auto_tp_clean,
                     existing_resting_sell_override=0,
+                    kalshi_position_count_override=fill_count_int,
                 )
             except Exception as exc:
                 auto_tp_error = str(exc)
@@ -3703,11 +3901,15 @@ class KalshiTradingManager:
         # ---- Stage 2: Basket-Wide Free-Roll & Convex Exit Calculation + Fill-Gated Sell Orders ----
         for s1 in stage1_legs:
             if clean_mode == "live" and s1["filled_count"] >= 1:
-                s1["existing_resting_sell_count"] = self.get_existing_resting_sell_count(
+                s1["existing_resting_sell_count"] = self.count_live_resting_sell_contracts(
+                    s1["ticker"], s1["side"]
+                )
+                s1["kalshi_position_count"] = self.get_kalshi_position_count(
                     s1["ticker"], s1["side"]
                 )
             else:
                 s1["existing_resting_sell_count"] = 0
+                s1["kalshi_position_count"] = None
 
         exit_plan = compute_strategy4_exit_plan(stage1_legs, runner_tp_cents=runner_tp_cents)
         paper_updated = False
@@ -3733,6 +3935,7 @@ class KalshiTradingManager:
                         tp_price_cents=int(tp_c),
                         client_order_id=tp_cid,
                         existing_resting_sell_override=s1["existing_resting_sell_count"],
+                        kalshi_position_count_override=s1["kalshi_position_count"],
                     )
                     s1["auto_tp_order"] = tp_res
                 except Exception as exc:

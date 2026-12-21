@@ -576,24 +576,67 @@ export const DailyReportTab: React.FC<Props> = ({
           </div>
         </div>
 
-        {/* Phase 2 Live Anchor P0, ATR(14d), Favorable Move ATR, 2-Tranche & Anti-Chase Guard Strip */}
+        {/* Phase 2.5 Live Anchor P0 + anchor_ticker, P0 Implied Cents, Live Implied Move $, & 2-Tranche Anti-Chase Strip */}
         {(() => {
           const p2 = statusData?.phase2_telemetry;
+          const p0Cents = typeof p2?.p0_implied_cents === 'number' ? p2.p0_implied_cents : null;
+          const volSource = p2?.volatility_source || 'PARQUET_ATR_FALLBACK';
+          const isKalshiLive = volSource === 'KALSHI_LIVE_LADDER';
+          const liveMoveUsd =
+            typeof p2?.live_implied_move_usd === 'number'
+              ? p2.live_implied_move_usd
+              : p2?.atr_14d ?? 38.0;
+          const lockCents = p2?.p0_anti_chase_lock_cents ?? 68;
+          const unlockCents = p2?.p0_anti_chase_unlock_cents ?? 63;
+          const giftMinC = p2?.p0_gift_boost_min_cents ?? 18;
+          const giftMaxC = p2?.p0_gift_boost_max_cents ?? 38;
           const favMove = p2?.favorable_move_atr ?? null;
           const maxAtr = p2?.anti_chase_max_atr ?? configDraft.anti_chase_max_atr ?? 0.6;
           const giftAtr = p2?.gift_boost_atr ?? configDraft.gift_boost_atr ?? 0.25;
+
           const antiChaseActive =
-            Boolean(p2?.anti_chase_active) || (favMove !== null && favMove > maxAtr);
-          const isGiftZone = favMove !== null && favMove <= -giftAtr;
+            Boolean(p2?.anti_chase_active) ||
+            (isKalshiLive && p0Cents !== null
+              ? p0Cents > lockCents
+              : favMove !== null && favMove > maxAtr);
+          const isGiftDiscount =
+            isKalshiLive && p0Cents !== null
+              ? p0Cents >= giftMinC && p0Cents <= giftMaxC
+              : favMove !== null && favMove <= -giftAtr;
+          const isShockBelow18 = isKalshiLive && p0Cents !== null && p0Cents < giftMinC;
+
+          // Card 2 badge color: emerald discount 18..38¢, sky normal 38..68¢, amber lock > 68¢ (rose if < 18¢ shock)
+          const p0BadgeCls =
+            p0Cents === null
+              ? 'bg-slate-100 text-slate-700 border-slate-300'
+              : p0Cents > lockCents || antiChaseActive
+              ? 'bg-amber-100 text-amber-950 border-amber-400'
+              : isGiftDiscount
+              ? 'bg-emerald-100 text-emerald-950 border-emerald-400'
+              : isShockBelow18
+              ? 'bg-rose-100 text-rose-950 border-rose-400'
+              : 'bg-sky-100 text-sky-950 border-sky-400';
+
+          const p0ZoneLabel =
+            p0Cents === null
+              ? 'در انتظار درونیابی تابلو...'
+              : p0Cents > lockCents || antiChaseActive
+              ? `🔒 کهربایی قفل (> ${lockCents}¢ · منتظر ≤ ${unlockCents}¢)`
+              : isGiftDiscount
+              ? `🎁 سبز تخفیف (${giftMinC}..${giftMaxC}¢ ➔ ورود ۱۰۰٪ Gift Boost)`
+              : isShockBelow18
+              ? `⚠️ شوک خبری (< ${giftMinC}¢ · عدم بوست)`
+              : `📘 آبی نرمال (${giftMaxC}..${lockCents}¢ · ورود پله‌ای ۶۰/۴۰)`;
+
           return (
             <div
               data-testid="autopilot-phase2-telemetry-strip"
-              className="rounded-xl border border-amber-300 bg-gradient-to-l from-amber-50/90 via-white to-indigo-50/60 p-3 grid grid-cols-1 sm:grid-cols-2 xl:grid-cols-4 gap-2.5 text-xs"
+              className="rounded-xl border border-amber-300 bg-gradient-to-l from-amber-50/90 via-white to-sky-50/60 p-3 grid grid-cols-1 sm:grid-cols-2 xl:grid-cols-4 gap-2.5 text-xs"
             >
-              {/* Card 1: Daily Anchor P0 */}
+              {/* Card 1: Daily Anchor P0 + anchor_ticker */}
               <div className="rounded-lg border border-amber-200 bg-white px-3 py-2 flex flex-col justify-between gap-1">
                 <div className="flex items-center justify-between text-[10px] font-extrabold text-amber-950">
-                  <span>⚓ لنگر مرجع روزانه (P₀ · 18:05 ET)</span>
+                  <span>⚓ لنگر روزانه P₀</span>
                   <span className="font-mono text-slate-500 ltr-num">
                     {p2?.target_date || statusData?.today_et_date || '—'}
                   </span>
@@ -603,21 +646,30 @@ export const DailyReportTab: React.FC<Props> = ({
                     data-testid="phase2-anchor-p0"
                     className="text-sm font-extrabold text-slate-950"
                   >
-                    {p2?.anchor_price_p0 ? `$${formatPrice(p2.anchor_price_p0)}` : 'در انتظار سشن ۱۸:۰۵'}
+                    {p2?.anchor_price_p0 ? `$${formatPrice(p2.anchor_price_p0)}` : 'در انتظار ۱۸:۰۵ ET'}
                   </span>
                   <span className="text-[10px] font-bold text-sky-800">
                     {p2?.spot_price_now ? `Spot: $${formatPrice(p2.spot_price_now)}` : ''}
                   </span>
                 </div>
-                <div className="text-[10px] text-slate-500 font-mono ltr-num truncate">
-                  {p2?.anchor_source ? `Source: ${p2.anchor_source}` : 'فایل: /app/data/daily_anchors.json'}
+                <div
+                  dir="ltr"
+                  data-testid="phase2-anchor-ticker"
+                  className="text-[10px] font-mono font-bold text-indigo-900 ltr-num truncate"
+                  title={p2?.anchor_ticker || p2?.anchor_source || ''}
+                >
+                  {p2?.anchor_ticker
+                    ? `Ticker: ${p2.anchor_ticker}`
+                    : p2?.anchor_source
+                    ? `Source: ${p2.anchor_source}`
+                    : 'فایل: /app/data/daily_anchors.json'}
                 </div>
               </div>
 
-              {/* Card 2: ATR(14d) & Live favorable_move_atr */}
-              <div className="rounded-lg border border-indigo-200 bg-white px-3 py-2 flex flex-col justify-between gap-1">
-                <div className="flex items-center justify-between text-[10px] font-extrabold text-indigo-950">
-                  <span>📐 نوسان ۱۴روزه (ATR₁₄) و حرکت نرمال</span>
+              {/* Card 2: Live Anchor Implied Probability (P0 Implied ¢) */}
+              <div className="rounded-lg border border-sky-200 bg-white px-3 py-2 flex flex-col justify-between gap-1">
+                <div className="flex items-center justify-between text-[10px] font-extrabold text-sky-950">
+                  <span>🎯 احتمال زنده لنگر (P₀ Implied ¢)</span>
                   {p2?.predicted_dir && (
                     <span
                       className={`rounded px-1.5 py-0.2 font-mono text-[10px] font-extrabold ${
@@ -632,79 +684,94 @@ export const DailyReportTab: React.FC<Props> = ({
                 </div>
                 <div dir="ltr" className="flex items-baseline justify-between font-mono ltr-num">
                   <span
-                    data-testid="phase2-atr-14d"
-                    className="text-sm font-extrabold text-slate-950"
+                    data-testid="phase2-p0-implied-cents"
+                    className={`rounded px-2 py-0.5 text-sm font-extrabold border ${p0BadgeCls}`}
                   >
-                    ATR₁₄: ${p2?.atr_14d ? p2.atr_14d.toFixed(2) : '38.00'}
+                    {p0Cents !== null ? `${p0Cents.toFixed(1)}¢` : '— ¢'}
                   </span>
+                  <span className="text-[10px] font-bold text-slate-500">
+                    Ref: 50.0¢ @ P₀
+                  </span>
+                </div>
+                <div className="text-[10px] text-slate-700 font-semibold truncate">
+                  {p0ZoneLabel}
+                </div>
+              </div>
+
+              {/* Card 3: Live Ladder Implied Move ($) + Source Badge (KALSHI LIVE / ATR Fallback) */}
+              <div className="rounded-lg border border-indigo-200 bg-white px-3 py-2 flex flex-col justify-between gap-1">
+                <div className="flex items-center justify-between gap-1 text-[10px] font-extrabold text-indigo-950">
+                  <span className="truncate">📐 دامنه نوسان ضمنی تابلو (Live Implied Move $)</span>
                   <span
-                    data-testid="phase2-favorable-move-atr"
-                    className={`rounded px-1.5 py-0.5 text-xs font-extrabold border ${
-                      antiChaseActive
-                        ? 'bg-rose-100 text-rose-950 border-rose-400'
-                        : isGiftZone
-                        ? 'bg-indigo-100 text-indigo-950 border-indigo-300'
-                        : 'bg-emerald-50 text-emerald-900 border-emerald-300'
+                    data-testid="phase2-volatility-source"
+                    className={`shrink-0 rounded px-1.5 py-0.2 font-mono text-[9px] font-extrabold border ltr-num ${
+                      isKalshiLive
+                        ? 'bg-emerald-100 text-emerald-950 border-emerald-400'
+                        : 'bg-amber-100 text-amber-950 border-amber-300'
                     }`}
                   >
-                    {favMove !== null
-                      ? `${favMove >= 0 ? '+' : ''}${favMove.toFixed(2)} ATR`
-                      : '0.00 ATR'}
+                    {isKalshiLive ? 'KALSHI LIVE' : 'ATR Fallback'}
                   </span>
                 </div>
-                <div className="text-[10px] text-slate-600 font-semibold">
-                  {isGiftZone
-                    ? '🎁 منطقه Gift Boost آسیا (≤ -0.25 ATR ➔ ورود ۱۰۰٪)'
-                    : 'فرمول: d × (Spot − P₀) / ATR₁₄'}
-                </div>
-              </div>
-
-              {/* Card 3: 2-Tranche State Machine (T1 60% & T2 40%) */}
-              <div className="rounded-lg border border-sky-200 bg-white px-3 py-2 flex flex-col justify-between gap-1">
-                <div className="flex items-center justify-between text-[10px] font-extrabold text-sky-950">
-                  <span>🎯 ماشین وضعیت ۲ قسطی (۶۰٪ / ۴۰٪)</span>
+                <div dir="ltr" className="flex items-baseline justify-between font-mono ltr-num">
                   <span
-                    data-testid="phase2-tranche-stage"
-                    className="rounded bg-sky-100 text-sky-950 px-1.5 py-0.2 font-mono text-[10px] ltr-num"
+                    data-testid="phase2-live-implied-move"
+                    className="text-sm font-extrabold text-slate-950"
                   >
-                    {p2?.tranche_stage || 'NO_POSITION'}
+                    ±${liveMoveUsd.toFixed(2)}
+                  </span>
+                  <span className="text-[10px] font-bold text-slate-600">
+                    ATR₁₄: ${(p2?.atr_14d ?? 38.0).toFixed(2)}
                   </span>
                 </div>
-                <div className="flex items-center justify-between gap-1.5 text-[11px] font-mono ltr-num">
-                  <span className="rounded border border-slate-200 bg-slate-50 px-1.5 py-0.5 font-extrabold text-slate-900">
-                    {p2?.tranche1_label || 'T1 (60%)'}: {p2?.tranche1_status || 'WAITING'}
-                    {p2 && p2.tranche1_cost_usd > 0 ? ` ($${p2.tranche1_cost_usd.toFixed(2)})` : ''}
-                  </span>
-                  <span className="rounded border border-slate-200 bg-slate-50 px-1.5 py-0.5 font-extrabold text-slate-900">
-                    {p2?.tranche2_label || 'T2 (40%)'}: {p2?.tranche2_status || 'PENDING_T1'}
-                    {p2 && p2.tranche2_cost_usd > 0 ? ` ($${p2.tranche2_cost_usd.toFixed(2)})` : ''}
-                  </span>
-                </div>
-                <div className="text-[10px] text-slate-600 font-semibold">
-                  T1: ۲۰:۰۰ شب قبل · T2: لندن ۰۲:۳۰–۰۴:۳۰ / COMEX ۰۸:۳۵
+                <div className="text-[10px] text-slate-600 font-semibold truncate">
+                  {isKalshiLive
+                    ? `نردبان زنده کالشی (${toPersianDigits(p2?.liquid_strikes_count ?? 2)} استرایک نقد · |K₂₅−K₇₅|×1.15)`
+                    : 'پشتیبان Tier-3 از ۱۴ روز تسویه‌شده Parquet'}
                 </div>
               </div>
 
-              {/* Card 4: Anti-Chase ATR Guard */}
+              {/* Card 4: Tranche 1 (60%) & Tranche 2 (40%) + Native Anti-Chase Guard (Lock > 68¢ | Unlock <= 63¢) */}
               <div
                 data-testid="phase2-antichase-card"
                 className={`rounded-lg border px-3 py-2 flex flex-col justify-between gap-1 ${
                   antiChaseActive
-                    ? 'border-rose-400 bg-rose-50/90 text-rose-950'
-                    : 'border-emerald-300 bg-emerald-50/60 text-emerald-950'
+                    ? 'border-amber-400 bg-amber-50/95 text-amber-950'
+                    : 'border-emerald-300 bg-emerald-50/60 text-slate-950'
                 }`}
               >
-                <div className="flex items-center justify-between text-[10px] font-extrabold">
-                  <span>🛡️ محافظ ضدتعقیب (Anti-Chase Guard)</span>
-                  <span className="font-mono ltr-num">Max: +{maxAtr.toFixed(2)} ATR</span>
+                <div className="flex items-center justify-between gap-1 text-[10px] font-extrabold">
+                  <span>🛡️ قسط ۱/۲ و گارد ضدتعقیب</span>
+                  <span
+                    dir="ltr"
+                    data-testid="phase2-tranche-stage"
+                    className="rounded bg-white/90 border border-slate-300 text-slate-900 px-1.5 py-0.2 font-mono text-[9px] ltr-num"
+                  >
+                    {p2?.tranche_stage || 'NO_POSITION'}
+                  </span>
                 </div>
-                <div className="text-xs font-extrabold">
-                  {antiChaseActive
-                    ? '⛔ مسدود ضدتعقیب — منتظر پولبک ≤ +0.45 ATR'
-                    : '✅ آزاد و ایمن (عدم فرار قیمت از لنگر P₀)'}
+                <div className="flex items-center justify-between gap-1 text-[10px] font-mono ltr-num">
+                  <span className="rounded border border-slate-200 bg-white px-1.5 py-0.5 font-extrabold text-slate-900 truncate">
+                    {p2?.tranche1_label || 'T1 (60%)'}: {p2?.tranche1_status || 'WAITING'}
+                    {p2 && p2.tranche1_cost_usd > 0 ? ` ($${p2.tranche1_cost_usd.toFixed(0)})` : ''}
+                  </span>
+                  <span className="rounded border border-slate-200 bg-white px-1.5 py-0.5 font-extrabold text-slate-900 truncate">
+                    {p2?.tranche2_label || 'T2 (40%)'}: {p2?.tranche2_status || 'PENDING_T1'}
+                    {p2 && p2.tranche2_cost_usd > 0 ? ` ($${p2.tranche2_cost_usd.toFixed(0)})` : ''}
+                  </span>
                 </div>
-                <div className="text-[10px] font-semibold opacity-90">
-                  در حرکت بالای {(maxAtr * 100).toFixed(0)}٪ ATR ورود جدید تا پولبک مسدود است.
+                <div
+                  dir="ltr"
+                  className={`text-[10px] font-mono font-extrabold ltr-num flex items-center justify-between ${
+                    antiChaseActive ? 'text-amber-950' : 'text-emerald-900'
+                  }`}
+                >
+                  <span>
+                    {antiChaseActive ? '⛔ LOCKED (Anti-Chase)' : '✅ Anti-Chase Ready'}
+                  </span>
+                  <span>
+                    Lock &gt; {lockCents}¢ | Unlock ≤ {unlockCents}¢
+                  </span>
                 </div>
               </div>
             </div>
@@ -1641,21 +1708,41 @@ export const DailyReportTab: React.FC<Props> = ({
                               TP2 ★ ${formatPrice(rep.tp2.price)} ({formatSignedPct(rep.tp2.pct)})
                             </div>
                           )}
-                          {typeof rep.favorable_move_atr === 'number' && (
+                          {typeof rep.p0_implied_cents === 'number' ? (
                             <div
                               dir="ltr"
                               className={`font-mono text-[10px] font-bold ltr-num mt-0.5 ${
-                                rep.anti_chase_triggered || rep.favorable_move_atr > 0.6
+                                rep.anti_chase_triggered || rep.p0_implied_cents > 68
+                                  ? 'text-amber-700'
+                                  : rep.p0_implied_cents >= 18 && rep.p0_implied_cents <= 38
+                                  ? 'text-emerald-700'
+                                  : rep.p0_implied_cents < 18
                                   ? 'text-rose-700'
-                                  : rep.favorable_move_atr <= -0.25
-                                  ? 'text-indigo-700'
-                                  : 'text-slate-600'
+                                  : 'text-sky-800'
                               }`}
                             >
-                              Move: {rep.favorable_move_atr >= 0 ? '+' : ''}
-                              {rep.favorable_move_atr.toFixed(2)} ATR
-                              {rep.atr_14d ? ` (ATR:$${rep.atr_14d.toFixed(0)})` : ''}
+                              P₀ Implied: {rep.p0_implied_cents.toFixed(1)}¢
+                              {typeof rep.live_implied_move_usd === 'number'
+                                ? ` (Move:±$${rep.live_implied_move_usd.toFixed(0)})`
+                                : ''}
                             </div>
+                          ) : (
+                            typeof rep.favorable_move_atr === 'number' && (
+                              <div
+                                dir="ltr"
+                                className={`font-mono text-[10px] font-bold ltr-num mt-0.5 ${
+                                  rep.anti_chase_triggered || rep.favorable_move_atr > 0.6
+                                    ? 'text-rose-700'
+                                    : rep.favorable_move_atr <= -0.25
+                                    ? 'text-indigo-700'
+                                    : 'text-slate-600'
+                                }`}
+                              >
+                                Move: {rep.favorable_move_atr >= 0 ? '+' : ''}
+                                {rep.favorable_move_atr.toFixed(2)} ATR
+                                {rep.atr_14d ? ` (ATR:$${rep.atr_14d.toFixed(0)})` : ''}
+                              </div>
+                            )
                           )}
                         </td>
 

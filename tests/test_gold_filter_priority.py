@@ -3223,9 +3223,9 @@ def _install_mutable_autopilot_kalshi_board(
         anchor_k = round(min(p0 - 0.5, tp1_price - 0.5), 2)
         sniper_k = round(max(p0 + 1.0, tp3_price - 0.25), 2)
         if tight_no_edge:
-            # Overpriced Asks -> negative/tiny Net Edge
-            anchor_ya, anchor_yb = "0.9700", "0.9500"
-            sniper_ya, sniper_yb = "0.9600", "0.9400"
+            # Monotonic 50¢-bracketing ladder (`p0_implied_cents ≈ 50¢`, normal ATM) with Asks outside `[14¢..62¢]` (`67¢`, `63¢`, `12¢`)
+            anchor_ya, anchor_yb = "0.6700", "0.6500"
+            sniper_ya, sniper_yb = "0.1200", "0.1000"
         else:
             anchor_ya, anchor_yb = "0.4000", "0.3700"
             sniper_ya, sniper_yb = "0.1200", "0.0900"
@@ -3251,10 +3251,10 @@ def _install_mutable_autopilot_kalshi_board(
                 "strike_type": "greater",
                 "floor_strike": atm_k,
                 "close_time": close_iso,
-                "yes_bid_dollars": "0.4900" if not tight_no_edge else "0.9700",
-                "yes_ask_dollars": "0.5100" if not tight_no_edge else "0.9800",
-                "no_bid_dollars": "0.4900" if not tight_no_edge else "0.0200",
-                "no_ask_dollars": "0.5100" if not tight_no_edge else "0.0300",
+                "yes_bid_dollars": "0.4900" if not tight_no_edge else "0.6100",
+                "yes_ask_dollars": "0.5100" if not tight_no_edge else "0.6300",
+                "no_bid_dollars": "0.4900" if not tight_no_edge else "0.3700",
+                "no_ask_dollars": "0.5100" if not tight_no_edge else "0.3900",
                 "volume_fp": "500.00",
                 "title": f"Gold above {atm_k:.2f}?",
             },
@@ -3278,8 +3278,8 @@ def _install_mutable_autopilot_kalshi_board(
         anchor_k = round(max(p0 + 0.5, tp1_price + 0.5), 2)
         sniper_k = round(min(p0 - 1.0, tp3_price + 0.25), 2)
         if tight_no_edge:
-            anchor_na, anchor_nb = "0.9700", "0.9500"
-            sniper_na, sniper_nb = "0.9600", "0.9400"
+            anchor_na, anchor_nb = "0.6700", "0.6500"
+            sniper_na, sniper_nb = "0.1200", "0.1000"
         else:
             anchor_na, anchor_nb = "0.4000", "0.3700"
             sniper_na, sniper_nb = "0.1200", "0.0900"
@@ -3305,10 +3305,10 @@ def _install_mutable_autopilot_kalshi_board(
                 "strike_type": "greater",
                 "floor_strike": atm_k,
                 "close_time": close_iso,
-                "yes_bid_dollars": "0.4900" if not tight_no_edge else "0.0200",
-                "yes_ask_dollars": "0.5100" if not tight_no_edge else "0.0300",
-                "no_bid_dollars": "0.4900" if not tight_no_edge else "0.9700",
-                "no_ask_dollars": "0.5100" if not tight_no_edge else "0.9800",
+                "yes_bid_dollars": "0.4900" if not tight_no_edge else "0.3700",
+                "yes_ask_dollars": "0.5100" if not tight_no_edge else "0.3900",
+                "no_bid_dollars": "0.4900" if not tight_no_edge else "0.6100",
+                "no_ask_dollars": "0.5100" if not tight_no_edge else "0.6300",
                 "volume_fp": "500.00",
                 "title": f"Gold above {atm_k:.2f}?",
             },
@@ -5831,12 +5831,16 @@ def _make_phase2_board_controller(
         .replace("+00:00", "Z")
     )
 
+    prof_init, pq_init = app.state.autopilot._resolve_active_profile_and_parquet()
+    atr_ref = app.state.autopilot.compute_atr_14d(prof_init["id"], pq_init, target_date=settlement_date)
+
     state: Dict[str, Any] = {
         "spot": float(initial_spot),
         "spread_cents": int(spread_cents),
         "anchor_ask_cents": 50,
         "accel_ask_cents": 32,
         "runner_ask_cents": 18,
+        "p0_cents_override": None,
         "custom_markets": None,
     }
 
@@ -5846,8 +5850,8 @@ def _make_phase2_board_controller(
 
         spot = round(float(state["spot"]), 2)
         sp = max(1, int(state["spread_cents"]))
-        half_lo = sp // 2
-        half_hi = sp - half_lo
+        is_up_dir = predicted_dir.upper() == "UP"
+        dir_sign = 1.0 if is_up_dir else -1.0
 
         # Pair of bracketing ATM reference strikes at `spot ± 0.10` (`88¢` and `12¢` YES mid -> exact 50¢ crossing at `spot`!)
         # Both reference strikes have asks (`89¢` / `13¢`) strictly outside `[14¢, 62¢]`, so Strategy 4 always selects TANCHOR/TACCEL/TRUNNER.
@@ -5857,7 +5861,7 @@ def _make_phase2_board_controller(
         def _mk_t_market(tkr_suffix: str, floor_k: float, side_ask_c: int, is_for_signal_side: bool = True) -> Dict[str, Any]:
             side_ask_c = max(2, min(98, int(side_ask_c)))
             side_bid_c = max(1, side_ask_c - sp)
-            if predicted_dir.upper() == "UP" or not is_for_signal_side:
+            if is_up_dir or not is_for_signal_side:
                 yb, ya = side_bid_c, side_ask_c
                 nb, na = 100 - ya, 100 - yb
             else:
@@ -5907,7 +5911,7 @@ def _make_phase2_board_controller(
             "title": f"Gold above {k_atm_hi:.2f}?",
         }
 
-        if predicted_dir.upper() == "UP":
+        if is_up_dir:
             k_anchor = round(initial_spot + 1.0, 2)
             k_accel = round(initial_spot + 8.0, 2)
             k_runner = round(initial_spot + 16.0, 2)
@@ -5916,13 +5920,52 @@ def _make_phase2_board_controller(
             k_accel = round(initial_spot - 8.0, 2)
             k_runner = round(initial_spot - 16.0, 2)
 
-        return [
+        mkts_out = [
             m_cross_lo,
             m_cross_hi,
             _mk_t_market("TANCHOR", k_anchor, state["anchor_ask_cents"]),
             _mk_t_market("TACCEL", k_accel, state["accel_ask_cents"]),
             _mk_t_market("TRUNNER", k_runner, state["runner_ask_cents"]),
         ]
+
+        # When spot moves away from P0 (`initial_spot`) or `p0_cents_override` is explicitly set,
+        # emit tight P0-bracketing liquid strikes (`initial_spot ± 0.05`) reflecting the live binary curve at P0!
+        if state.get("p0_cents_override") is not None or abs(spot - float(initial_spot)) > 0.25:
+            if state.get("p0_cents_override") is not None:
+                target_dir_mid = max(2.0, min(98.0, float(state["p0_cents_override"])))
+            else:
+                s_logit = max(10.0, float(atr_ref) / 1.55)
+                target_dir_mid = max(
+                    2.0,
+                    min(98.0, 100.0 / (1.0 + math.exp(-dir_sign * (spot - float(initial_spot)) / s_logit))),
+                )
+            d_bid = max(1, min(97, int(round(target_dir_mid - 1.0))))
+            d_ask = min(99, max(d_bid + 1, int(round(target_dir_mid + 1.0))))
+            if is_up_dir:
+                yb_p0, ya_p0 = d_bid, d_ask
+                nb_p0, na_p0 = 100 - ya_p0, 100 - yb_p0
+            else:
+                nb_p0, na_p0 = d_bid, d_ask
+                yb_p0, ya_p0 = 100 - na_p0, 100 - nb_p0
+            for sfx_lbl, k_p0 in (("TP0LO", round(float(initial_spot) - 0.05, 2)), ("TP0HI", round(float(initial_spot) + 0.05, 2))):
+                mkts_out.append(
+                    {
+                        "ticker": f"{event_ticker}-{sfx_lbl}",
+                        "event_ticker": event_ticker,
+                        "status": "open",
+                        "strike_type": "greater",
+                        "floor_strike": k_p0,
+                        "close_time": close_iso,
+                        "yes_bid_dollars": f"{yb_p0 / 100.0:.4f}",
+                        "yes_ask_dollars": f"{ya_p0 / 100.0:.4f}",
+                        "no_bid_dollars": f"{nb_p0 / 100.0:.4f}",
+                        "no_ask_dollars": f"{na_p0 / 100.0:.4f}",
+                        "volume_fp": "1100.00",
+                        "title": f"Gold above {k_p0:.2f}?",
+                    }
+                )
+
+        return mkts_out
 
     def _mock_get(cache_key: str, endpoint_path: str, params=None, force_refresh: bool = False):
         mkts = _build_markets()
@@ -6853,4 +6896,524 @@ def test_phase2_live_two_tranche_freeroll_sell_non_collision(
     )
     assert capped_tp is not None
     assert capped_tp["filled_contracts_covered"] == 5
+
+
+# ==============================================================================
+# Phase 2.5: Live Kalshi Anchor Implied Cents (`p0_implied_cents`) +
+#            Live Ladder Implied Move (`live_implied_move_usd`) + Tier-3 ATR Fallback
+# ==============================================================================
+
+
+def test_phase25_p0_implied_cents_10usd_step_interpolation_outlier_spread_filter_and_anchor_ticker_backfill(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """
+    Phase 2.5 Test 1 (Section 1.1 – 1.3):
+    - Exact `$10`-step Gold strike interpolation: when `$P_0 = $3,663.00` lies halfway between
+      `$3,658.00` (`43¢` dir mid) and `$3,668.00` (`57¢` dir mid), `p0_implied_cents == 50.0¢`!
+    - Outlier spread filter (`ask - bid > 14¢`) and `B`-bracket market exclusion: corrupt wide quotes
+      (e.g. `10¢ / 30¢`, spread `20¢ > 14¢`) and `between` brackets are strictly ignored.
+    - Out-of-bounds `$P_0$` clamps safely to boundary liquid strike probability without division by zero.
+    - `daily_anchors.json` locks `anchor_ticker`, `anchor_strike_val`, and `anchor_initial_ask_cents`
+      and automatically backfills `anchor_ticker` onto pre-existing legacy records lacking it.
+    """
+    import datetime as _dt
+    import json as _json
+    from zoneinfo import ZoneInfo as _ZI
+    from backend.kalshi_client import compute_live_p0_board_metrics
+
+    # 1) Exact prompt scenario: P0 = $3,663 between $3,658 (43¢ DOWN mid) and $3,668 (57¢ DOWN mid)
+    #    plus an outlier wide-spread strike at $3,662 (spread 22¢ > 14¢) and a B-bracket at $3,663!
+    ladder_down = [
+        {
+            "ticker": "KXGOLDD-26DEC2217-T3658.00",
+            "status": "open",
+            "strike_type": "greater",
+            "floor_strike": 3658.00,
+            "yes_bid_dollars": "0.5500",
+            "yes_ask_dollars": "0.5900",  # YES mid = 57¢ -> NO bid=41¢, NO ask=45¢, NO mid = 43.0¢ (spread 4¢ <= 14¢)
+            "no_bid_dollars": "0.4100",
+            "no_ask_dollars": "0.4500",
+        },
+        {
+            # Outlier wide spread (22¢ > 14¢) right near P0 -> MUST be filtered out!
+            "ticker": "KXGOLDD-26DEC2217-T3662.00",
+            "status": "open",
+            "strike_type": "greater",
+            "floor_strike": 3662.00,
+            "yes_bid_dollars": "0.1000",
+            "yes_ask_dollars": "0.3200",
+            "no_bid_dollars": "0.6800",
+            "no_ask_dollars": "0.9000",
+        },
+        {
+            # Non-directional B-bracket market -> MUST be filtered out!
+            "ticker": "KXGOLDD-26DEC2217-B3663.00",
+            "status": "open",
+            "strike_type": "between",
+            "floor_strike": 3660.00,
+            "cap_strike": 3666.00,
+            "yes_bid_dollars": "0.1800",
+            "yes_ask_dollars": "0.2200",
+            "no_bid_dollars": "0.7800",
+            "no_ask_dollars": "0.8200",
+        },
+        {
+            "ticker": "KXGOLDD-26DEC2217-T3668.00",
+            "status": "open",
+            "strike_type": "greater",
+            "floor_strike": 3668.00,
+            "yes_bid_dollars": "0.4100",
+            "yes_ask_dollars": "0.4500",  # YES mid = 43¢ -> NO bid=55¢, NO ask=59¢, NO mid = 57.0¢ (spread 4¢ <= 14¢)
+            "no_bid_dollars": "0.5500",
+            "no_ask_dollars": "0.5900",
+        },
+    ]
+
+    m_down = compute_live_p0_board_metrics(
+        ladder_down,
+        predicted_dir="DOWN",
+        anchor_price_p0=3663.00,
+        fallback_atr_14d=38.0,
+    )
+    assert m_down["volatility_source"] == "KALSHI_LIVE_LADDER"
+    assert m_down["liquid_strikes_count"] == 2
+    assert m_down["p0_implied_cents"] == 50.0
+    assert m_down["anchor_ticker"] in ("KXGOLDD-26DEC2217-T3658.00", "KXGOLDD-26DEC2217-T3668.00")
+
+    # Symmetric UP check on the exact same board: 57¢ @ 3658 and 43¢ @ 3668 -> 50.0¢ at P0=3663!
+    m_up = compute_live_p0_board_metrics(
+        ladder_down,
+        predicted_dir="UP",
+        anchor_price_p0=3663.00,
+        fallback_atr_14d=38.0,
+    )
+    assert m_up["p0_implied_cents"] == 50.0
+
+    # Boundary clamping without zero-division when P0 is below min strike or above max strike
+    m_low_bound = compute_live_p0_board_metrics(ladder_down, predicted_dir="DOWN", anchor_price_p0=3610.00)
+    assert m_low_bound["p0_implied_cents"] == 43.0
+    m_high_bound = compute_live_p0_board_metrics(ladder_down, predicted_dir="DOWN", anchor_price_p0=3720.00)
+    assert m_high_bound["p0_implied_cents"] == 57.0
+
+    # 2) Verify `anchor_ticker` locking and legacy record auto-backfill in `/app/data/daily_anchors.json`
+    ny = _ZI("America/New_York")
+    d_dir = tmp_path / "p25_anchor_backfill"
+    d_dir.mkdir(parents=True, exist_ok=True)
+    target_tue = "2026-12-22"
+    # Seed a legacy daily_anchors.json record WITHOUT `anchor_ticker`
+    (d_dir / "daily_anchors.json").write_text(
+        _json.dumps(
+            {
+                target_tue: {
+                    "target_date": target_tue,
+                    "event_ticker": "KXGOLDD-26DEC2217",
+                    "series_ticker": "KXGOLDD",
+                    "anchor_price_p0": 3666.50,  # Closer to 3668.00 than 3658.00!
+                    "anchor_source": "LIVE_1805_ATM",
+                    "locked": True,
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+    app = create_app(data_dir=d_dir)
+    with TestClient(app) as c:
+        ap = app.state.autopilot
+        ap._scheduler_running = False
+        now_utc = _dt.datetime(2026, 12, 21, 20, 15, tzinfo=ny).astimezone(_dt.timezone.utc)
+        resolved = ap._resolve_or_lock_daily_anchor_p0(
+            target_date=target_tue,
+            event_ticker="KXGOLDD-26DEC2217",
+            series_ticker="KXGOLDD",
+            dt_now=now_utc,
+            live_markets=ladder_down,
+            predicted_dir="DOWN",
+        )
+        assert resolved is not None
+        assert resolved["anchor_price_p0"] == 3666.50
+        assert resolved["anchor_ticker"] == "KXGOLDD-26DEC2217-T3668.00"
+        assert resolved["anchor_strike_val"] == 3668.00
+        assert resolved["anchor_initial_ask_cents"] == 59.0
+        saved_disk = _json.loads((d_dir / "daily_anchors.json").read_text(encoding="utf-8"))
+        assert saved_disk[target_tue]["anchor_ticker"] == "KXGOLDD-26DEC2217-T3668.00"
+
+
+def test_phase25_live_implied_move_usd_k75_k25_logit_slope_clamp_and_tier3_atr_fallback() -> None:
+    """
+    Phase 2.5 Test 2 (Section 1.4):
+    - Direct quartile interpolation: `yes_mid = 75¢ -> K_75 = 3645.0` and `yes_mid = 25¢ -> K_25 = 3685.0`
+      gives `live_implied_move_usd = |3685 - 3645| * 1.15 = $46.00` (`KALSHI_LIVE_LADDER`).
+    - Clamps narrow ladders to `15.0` floor and wide crisis ladders to `130.0` ceiling.
+    - Tier-3 Fallback: when `< 2` liquid strikes exist on the board, returns
+      `volatility_source == "PARQUET_ATR_FALLBACK"` and `live_implied_move_usd == fallback_atr_14d`.
+    """
+    from backend.kalshi_client import compute_live_p0_board_metrics
+
+    def _mk_q(k: float, yb: int, ya: int) -> Dict[str, Any]:
+        return {
+            "ticker": f"KXGOLDD-26DEC2217-T{k:.2f}",
+            "status": "open",
+            "strike_type": "greater",
+            "floor_strike": k,
+            "yes_bid_dollars": f"{yb / 100.0:.4f}",
+            "yes_ask_dollars": f"{ya / 100.0:.4f}",
+            "no_bid_dollars": f"{(100 - ya) / 100.0:.4f}",
+            "no_ask_dollars": f"{(100 - yb) / 100.0:.4f}",
+        }
+
+    # 1) Exact quartile crossings: 3640 (80¢), 3650 (70¢) -> K_75 = 3645; 3680 (30¢), 3690 (20¢) -> K_25 = 3685
+    full_ladder = [
+        _mk_q(3640.0, 78, 82),
+        _mk_q(3650.0, 68, 72),
+        _mk_q(3665.0, 48, 52),
+        _mk_q(3680.0, 28, 32),
+        _mk_q(3690.0, 18, 22),
+    ]
+    res_full = compute_live_p0_board_metrics(full_ladder, predicted_dir="UP", anchor_price_p0=3665.0, fallback_atr_14d=38.0)
+    assert res_full["volatility_source"] == "KALSHI_LIVE_LADDER"
+    assert res_full["k_75"] == pytest.approx(3645.0, abs=0.05)
+    assert res_full["k_25"] == pytest.approx(3685.0, abs=0.05)
+    assert res_full["live_implied_move_usd"] == pytest.approx(46.00, abs=0.05)
+
+    # 2) Narrow ladder clamp -> 15.0 floor; Wide crisis ladder clamp -> 130.0 ceiling
+    narrow_ladder = [_mk_q(3660.0, 78, 82), _mk_q(3664.0, 18, 22)]
+    assert compute_live_p0_board_metrics(narrow_ladder, predicted_dir="UP", anchor_price_p0=3662.0)["live_implied_move_usd"] == 15.0
+
+    wide_ladder = [_mk_q(3550.0, 78, 82), _mk_q(3750.0, 18, 22)]
+    assert compute_live_p0_board_metrics(wide_ladder, predicted_dir="UP", anchor_price_p0=3650.0)["live_implied_move_usd"] == 130.0
+
+    # 3) Tier-3 Fallback (`< 2` liquid strikes: 1 valid + 1 wide spread 25¢ > 14¢)
+    sparse_board = [
+        _mk_q(3665.0, 48, 52),
+        _mk_q(3675.0, 20, 45),  # 25¢ spread -> rejected!
+    ]
+    res_fb = compute_live_p0_board_metrics(sparse_board, predicted_dir="UP", anchor_price_p0=3665.0, fallback_atr_14d=41.25)
+    assert res_fb["liquid_strikes_count"] == 1
+    assert res_fb["volatility_source"] == "PARQUET_ATR_FALLBACK"
+    assert res_fb["live_implied_move_usd"] == 41.25
+
+
+def test_phase25_gift_boost_fires_at_32c_and_shock_guard_blocks_boost_below_18c(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """
+    Phase 2.5 Test 3 (Section 2.1):
+    - At `p0_implied_cents = 12.0¢` (`< 18.0¢` extreme adverse news shock): NEVER fires Gift Boost
+      (`gift_boost_triggered is False`, `shock_guard_active is True`, `action == "WAITING_FOR_EDGE"`, 0 orders).
+    - When board stabilizes into `p0_implied_cents = 32.0¢` (`18.0 <= 32.0 <= 38.0`): immediately fires
+      `100% T1_FULL (100% · Gift Boost)` (`gift_boost_triggered is True`, `CYCLE_COMPLETE`)!
+    """
+    import datetime as _dt
+    from zoneinfo import ZoneInfo as _ZI
+
+    ny = _ZI("America/New_York")
+    app = create_app(data_dir=tmp_path / "p25_gift_vs_shock")
+    with TestClient(app) as c:
+        ap = app.state.autopilot
+        target_tue = "2026-12-22" if "2026-12-22" in _get_pending_daily_dates(c) else _get_pending_daily_dates(c)[0]
+        ar = c.post(
+            "/api/auto/run",
+            json={"timeframe": "daily", "target_date": target_tue, "chain_id": "ens_ref3_aligned"},
+        ).json()
+        p0_anchor = 4340.00
+        ctrl = _make_phase2_board_controller(
+            monkeypatch,
+            app,
+            event_ticker="KXGOLDD-26DEC2217",
+            settlement_date=target_tue,
+            initial_spot=p0_anchor,
+            predicted_dir=ar["predicted_dir"],
+            spread_cents=4,
+        )
+        c.post(
+            "/api/autopilot/config",
+            json={
+                "enabled": True,
+                "execution_mode": "DRY_RUN",
+                "min_consensus_level": "ANY",
+                "max_budget_usd": 50.0,
+                "consensus_sizing_enabled": False,
+                "auto_sync_sheets": False,
+            },
+        )
+        t_obj = _dt.date.fromisoformat(target_tue)
+        t_minus_1 = t_obj - _dt.timedelta(days=1)
+
+        # Lock P0 at T-1 18:06 ET
+        ap.run_once_sync(
+            ignore_time_window=False,
+            now_utc=_dt.datetime(t_minus_1.year, t_minus_1.month, t_minus_1.day, 18, 6, tzinfo=ny).astimezone(
+                _dt.timezone.utc
+            ),
+        )
+
+        # 1) Extreme news shock: `p0_implied_cents = 12.0¢` (< 18.0¢) -> NO boost, 0 orders!
+        ctrl["p0_cents_override"] = 12.0
+        r_shock = ap.run_once_sync(
+            ignore_time_window=False,
+            now_utc=_dt.datetime(t_minus_1.year, t_minus_1.month, t_minus_1.day, 20, 15, tzinfo=ny).astimezone(
+                _dt.timezone.utc
+            ),
+        )["timeframes"]["daily"]
+        assert r_shock["volatility_source"] == "KALSHI_LIVE_LADDER"
+        assert r_shock["p0_implied_cents"] == pytest.approx(12.0, abs=1.0)
+        assert r_shock["gift_boost_triggered"] is False
+        assert r_shock["shock_guard_active"] is True
+        assert r_shock["action"] == "WAITING_FOR_EDGE"
+        assert len(app.state.kalshi_manager._load_paper_trades()) == 0
+
+        # 2) Healthy Asian pullback: `p0_implied_cents = 32.0¢` (`18.0 <= 32.0 <= 38.0`) -> fires 100% Gift Boost!
+        ctrl["p0_cents_override"] = 32.0
+        ctrl["anchor_ask_cents"] = 44
+        r_boost = ap.run_once_sync(
+            ignore_time_window=False,
+            now_utc=_dt.datetime(t_minus_1.year, t_minus_1.month, t_minus_1.day, 20, 45, tzinfo=ny).astimezone(
+                _dt.timezone.utc
+            ),
+        )["timeframes"]["daily"]
+        assert r_boost["volatility_source"] == "KALSHI_LIVE_LADDER"
+        assert r_boost["p0_implied_cents"] == pytest.approx(32.0, abs=1.0)
+        assert r_boost["action"] == "ORDER_PLACED"
+        assert r_boost["gift_boost_triggered"] is True
+        assert r_boost["tranche_code"] == "T1_FULL"
+        assert r_boost["tranche_stage"] == "CYCLE_COMPLETE"
+        assert 35.0 <= r_boost["total_cost_usd"] <= 50.00
+
+
+def test_phase25_native_p0_cent_anti_chase_blocks_88c_at_0835_and_hysteresis_unlocks_at_62c(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """
+    Phase 2.5 Test 4 (Section 2.4):
+    - At NY morning `08:35 ET`, `p0_implied_cents = 88.0¢` (`> 68.0¢` after heavy London trend) strictly
+      locks Anti-Chase (`WAITING_PULLBACK_ANTI_CHASE`, 0 orders placed).
+    - Slight dip to `65.0¢` (`> 63.0¢`) stays latched & blocked (`WAITING_PULLBACK_ANTI_CHASE`).
+    - Pullback to `62.0¢` (`<= 63.0¢`) unlocks hysteresis and executes the entry!
+    """
+    import datetime as _dt
+    from zoneinfo import ZoneInfo as _ZI
+
+    ny = _ZI("America/New_York")
+    app = create_app(data_dir=tmp_path / "p25_antichase_88_62")
+    with TestClient(app) as c:
+        ap = app.state.autopilot
+        target_tue = "2026-12-22" if "2026-12-22" in _get_pending_daily_dates(c) else _get_pending_daily_dates(c)[0]
+        ar = c.post(
+            "/api/auto/run",
+            json={"timeframe": "daily", "target_date": target_tue, "chain_id": "ens_ref3_aligned"},
+        ).json()
+        p0_anchor = 4330.00
+        ctrl = _make_phase2_board_controller(
+            monkeypatch,
+            app,
+            event_ticker="KXGOLDD-26DEC2217",
+            settlement_date=target_tue,
+            initial_spot=p0_anchor,
+            predicted_dir=ar["predicted_dir"],
+            spread_cents=4,
+        )
+        c.post(
+            "/api/autopilot/config",
+            json={
+                "enabled": True,
+                "execution_mode": "DRY_RUN",
+                "min_consensus_level": "ANY",
+                "max_budget_usd": 50.0,
+                "consensus_sizing_enabled": False,
+                "auto_sync_sheets": False,
+            },
+        )
+        t_obj = _dt.date.fromisoformat(target_tue)
+        t_minus_1 = t_obj - _dt.timedelta(days=1)
+
+        # Lock P0 at T-1 18:06 ET
+        ap.run_once_sync(
+            ignore_time_window=False,
+            now_utc=_dt.datetime(t_minus_1.year, t_minus_1.month, t_minus_1.day, 18, 6, tzinfo=ny).astimezone(
+                _dt.timezone.utc
+            ),
+        )
+
+        # 1) 08:35 ET NY Open: `p0_implied_cents = 88.0¢` (> 68¢) -> BLOCKED by Native P0-Cent Anti-Chase!
+        ctrl["p0_cents_override"] = 88.0
+        r_0835 = ap.run_once_sync(
+            ignore_time_window=False,
+            now_utc=_dt.datetime(t_obj.year, t_obj.month, t_obj.day, 8, 35, tzinfo=ny).astimezone(_dt.timezone.utc),
+        )["timeframes"]["daily"]
+        assert r_0835["volatility_source"] == "KALSHI_LIVE_LADDER"
+        assert r_0835["p0_implied_cents"] == pytest.approx(88.0, abs=1.0)
+        assert r_0835["action"] == "WAITING_PULLBACK_ANTI_CHASE"
+        assert len(app.state.kalshi_manager._load_paper_trades()) == 0
+
+        st_locked = c.get("/api/autopilot/status").json()["phase2_telemetry"]
+        assert st_locked["anti_chase_active"] is True
+        assert st_locked["p0_anti_chase_lock_cents"] == 68.0
+        assert st_locked["p0_anti_chase_unlock_cents"] == 63.0
+
+        # 2) 09:45 ET: dips to `65.0¢` (still > 63.0¢ hysteresis unlock!) -> STILL BLOCKED!
+        ctrl["p0_cents_override"] = 65.0
+        r_0945 = ap.run_once_sync(
+            ignore_time_window=False,
+            now_utc=_dt.datetime(t_obj.year, t_obj.month, t_obj.day, 9, 45, tzinfo=ny).astimezone(_dt.timezone.utc),
+        )["timeframes"]["daily"]
+        assert r_0945["action"] == "WAITING_PULLBACK_ANTI_CHASE"
+        assert len(app.state.kalshi_manager._load_paper_trades()) == 0
+
+        # 3) 10:30 ET: pulls back to `62.0¢` (<= 63.0¢) -> Hysteresis UNLOCKS and executes order!
+        ctrl["p0_cents_override"] = 62.0
+        r_1030 = ap.run_once_sync(
+            ignore_time_window=False,
+            now_utc=_dt.datetime(t_obj.year, t_obj.month, t_obj.day, 10, 30, tzinfo=ny).astimezone(_dt.timezone.utc),
+        )["timeframes"]["daily"]
+        assert r_1030["p0_implied_cents"] == pytest.approx(62.0, abs=1.0)
+        assert r_1030["action"] == "ORDER_PLACED"
+        assert r_1030["tranche_stage"] == "CYCLE_COMPLETE"
+
+
+def test_phase25_london_53c_pullback_and_end_to_end_parquet_atr_tier3_fallback(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """
+    Phase 2.5 Test 5 (Section 2.3 & 2.4 Tier-3 Fallback):
+    - London `02:30..04:30 ET` fires Tranche 2 (`40%`) directly when `p0_implied_cents <= 53.0¢`
+      (e.g. `52.0¢`), even without a `6¢` Ask drop on T1's strike!
+    - When `< 2` liquid strikes exist on the live board (`len(liquid_pts) == 1`), AutoPilot cleanly
+      switches to `volatility_source == "PARQUET_ATR_FALLBACK"` and enforces Tier-3 ATR gates without error.
+    """
+    import datetime as _dt
+    from zoneinfo import ZoneInfo as _ZI
+
+    ny = _ZI("America/New_York")
+
+    # Part A: London pullback via `p0_implied_cents = 52.0¢ <= 53.0¢` (with 0¢ Ask drop on TANCHOR)
+    app_lon = create_app(data_dir=tmp_path / "p25_lon_52c")
+    with TestClient(app_lon) as c_lon:
+        ap = app_lon.state.autopilot
+        target_tue = "2026-12-22" if "2026-12-22" in _get_pending_daily_dates(c_lon) else _get_pending_daily_dates(c_lon)[0]
+        ar = c_lon.post(
+            "/api/auto/run",
+            json={"timeframe": "daily", "target_date": target_tue, "chain_id": "ens_ref3_aligned"},
+        ).json()
+        ctrl = _make_phase2_board_controller(
+            monkeypatch,
+            app_lon,
+            event_ticker="KXGOLDD-26DEC2217",
+            settlement_date=target_tue,
+            initial_spot=4330.00,
+            predicted_dir=ar["predicted_dir"],
+            spread_cents=4,
+        )
+        c_lon.post(
+            "/api/autopilot/config",
+            json={
+                "enabled": True,
+                "execution_mode": "DRY_RUN",
+                "min_consensus_level": "ANY",
+                "max_budget_usd": 50.0,
+                "consensus_sizing_enabled": False,
+                "auto_sync_sheets": False,
+            },
+        )
+        t_obj = _dt.date.fromisoformat(target_tue)
+        t_minus_1 = t_obj - _dt.timedelta(days=1)
+
+        ap.run_once_sync(
+            ignore_time_window=False,
+            now_utc=_dt.datetime(t_minus_1.year, t_minus_1.month, t_minus_1.day, 18, 6, tzinfo=ny).astimezone(
+                _dt.timezone.utc
+            ),
+        )
+        r_t1 = ap.run_once_sync(
+            ignore_time_window=False,
+            now_utc=_dt.datetime(t_minus_1.year, t_minus_1.month, t_minus_1.day, 20, 10, tzinfo=ny).astimezone(
+                _dt.timezone.utc
+            ),
+        )["timeframes"]["daily"]
+        assert r_t1["tranche_stage"] == "TRANCHE_1_OPEN"
+
+        # London 03:15 ET: `p0_implied_cents = 52.0¢ <= 53.0¢` (and anchor_ask_cents unchanged at 50¢) -> fires T2 (40%)!
+        ctrl["p0_cents_override"] = 52.0
+        r_t2 = ap.run_once_sync(
+            ignore_time_window=False,
+            now_utc=_dt.datetime(t_obj.year, t_obj.month, t_obj.day, 3, 15, tzinfo=ny).astimezone(_dt.timezone.utc),
+        )["timeframes"]["daily"]
+        assert r_t2["action"] == "ORDER_PLACED"
+        assert r_t2["tranche_code"] == "T2"
+        assert r_t2["tranche_stage"] == "CYCLE_COMPLETE"
+
+    # Part B: End-to-End Tier-3 `PARQUET_ATR_FALLBACK` when only 1 liquid strike exists on the board
+    app_fb = create_app(data_dir=tmp_path / "p25_tier3_fb")
+    with TestClient(app_fb) as c_fb:
+        ap_fb = app_fb.state.autopilot
+        ctrl_fb = _make_phase2_board_controller(
+            monkeypatch,
+            app_fb,
+            event_ticker="KXGOLDD-26DEC2217",
+            settlement_date=target_tue,
+            initial_spot=4330.00,
+            predicted_dir=ar["predicted_dir"],
+            spread_cents=4,
+        )
+        sd_dt = _dt.date.fromisoformat(target_tue)
+        close_iso = (
+            _dt.datetime(sd_dt.year, sd_dt.month, sd_dt.day, 17, 0, tzinfo=ny)
+            .astimezone(_dt.timezone.utc)
+            .isoformat()
+            .replace("+00:00", "Z")
+        )
+        is_up = ar["predicted_dir"] == "UP"
+        # Single liquid Anchor strike (spread 4¢ <= 12¢) + wide illiquid strike (spread 30¢ > 14¢)
+        ctrl_fb["custom_markets"] = [
+            {
+                "ticker": "KXGOLDD-26DEC2217-T4330.00",
+                "event_ticker": "KXGOLDD-26DEC2217",
+                "status": "open",
+                "strike_type": "greater",
+                "floor_strike": 4330.00,
+                "close_time": close_iso,
+                "yes_bid_dollars": "0.4600" if is_up else "0.5000",
+                "yes_ask_dollars": "0.5000" if is_up else "0.5400",
+                "no_bid_dollars": "0.5000" if is_up else "0.4600",
+                "no_ask_dollars": "0.5400" if is_up else "0.5000",
+                "volume_fp": "900.00",
+                "title": "Gold above 4330?",
+            },
+            {
+                "ticker": "KXGOLDD-26DEC2217-T4360.00",
+                "event_ticker": "KXGOLDD-26DEC2217",
+                "status": "open",
+                "strike_type": "greater",
+                "floor_strike": 4360.00,
+                "close_time": close_iso,
+                "yes_bid_dollars": "0.1000",
+                "yes_ask_dollars": "0.4000",  # 30¢ spread -> filtered out of liquid curve!
+                "no_bid_dollars": "0.6000",
+                "no_ask_dollars": "0.9000",
+                "volume_fp": "50.00",
+                "title": "Gold above 4360?",
+            },
+        ]
+        c_fb.post(
+            "/api/autopilot/config",
+            json={
+                "enabled": True,
+                "execution_mode": "DRY_RUN",
+                "min_consensus_level": "ANY",
+                "max_budget_usd": 50.0,
+                "consensus_sizing_enabled": False,
+                "auto_sync_sheets": False,
+            },
+        )
+        r_fb = ap_fb.run_once_sync(
+            ignore_time_window=False,
+            now_utc=_dt.datetime(t_minus_1.year, t_minus_1.month, t_minus_1.day, 20, 10, tzinfo=ny).astimezone(
+                _dt.timezone.utc
+            ),
+        )["timeframes"]["daily"]
+        assert r_fb["volatility_source"] == "PARQUET_ATR_FALLBACK"
+        assert r_fb["action"] == "ORDER_PLACED"
+        assert r_fb["tranche_code"] == "T1"
+        assert r_fb["live_implied_move_usd"] == r_fb["atr_14d"]
+
 

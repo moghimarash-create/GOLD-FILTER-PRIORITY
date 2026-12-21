@@ -37,6 +37,7 @@ from .kalshi_client import (
     compute_fee_adjusted_edge_and_kelly,
     compute_kalshi_maker_fee_dollars,
     compute_kalshi_taker_fee_dollars,
+    compute_live_p0_board_metrics,
     compute_strategy4_exit_plan,
     evaluate_strike_on_twins,
     extract_ny_settlement_date_and_time,
@@ -62,7 +63,7 @@ STATUS_LABELS_FA: Dict[str, str] = {
     "SETTLED_LOSS": "تسویه‌شده ۱۷:۰۰ · بازنده ✕",
     "WAITING_FOR_WINDOW": "در انتظار شروع پنجره ورود روز هدف (ET)",
     "WAITING_FOR_EDGE": "در حال رصد پولبک و Net Edge...",
-    "WAITING_PULLBACK_ANTI_CHASE": "مسدود ضدتعقیب (Anti-Chase) · منتظر پولبک ≤ ۰.۴۵ ATR",
+    "WAITING_PULLBACK_ANTI_CHASE": "مسدود ضدتعقیب (Anti-Chase) · منتظر پولبک ≤ ۶۳¢",
     "MARKET_DATA_UNAVAILABLE": "دیتای مظنه زنده کالشی موقتاً در دسترس نیست",
     "SKIPPED_LOW_CONSENSUS": "ردشده (توافق کمتر از حد نصاب)",
     "SKIPPED_NO_EDGE": "ردشده (عدم برتری خالص کافی تا پایان پنجره)",
@@ -96,6 +97,14 @@ DEFAULT_ATR_14D_USD = 38.0
 MIN_ATR_14D_USD = 18.0
 MAX_ATR_14D_USD = 120.0
 MIN_TWO_TRANCHE_BUDGET_USD = 18.0
+
+# Phase 2.5 Native Kalshi P0-Implied-Cent Timing Gate Thresholds
+P0_GIFT_BOOST_MIN_CENTS = 18.0
+P0_GIFT_BOOST_MAX_CENTS = 38.0
+P0_LONDON_PULLBACK_MAX_CENTS = 53.0
+P0_COMEX_DIRECT_MAX_CENTS = 60.0
+P0_ANTI_CHASE_LOCK_CENTS = 68.0
+P0_ANTI_CHASE_UNLOCK_CENTS = 63.0
 
 DEFAULT_AUTOPILOT_CONFIG: Dict[str, Any] = {
     "enabled": False,
@@ -617,6 +626,8 @@ class AutoPilotScheduler:
         except Exception:
             return DEFAULT_ATR_14D_USD
 
+    compute_live_p0_board_metrics = staticmethod(compute_live_p0_board_metrics)
+
     def _resolve_or_lock_daily_anchor_p0(
         self,
         *,
@@ -626,12 +637,16 @@ class AutoPilotScheduler:
         dt_now: datetime.datetime,
         live_markets: Optional[List[Dict[str, Any]]] = None,
         live_implied_spot: Optional[float] = None,
+        predicted_dir: Optional[str] = None,
     ) -> Optional[Dict[str, Any]]:
         """
-        Phase 2 Daily Anchor `$P_0$` Lock (`/app/data/daily_anchors.json`):
+        Phase 2 / 2.5 Daily Anchor `$P_0$` + `anchor_ticker` Lock (`/app/data/daily_anchors.json`):
           - Once `T-1 18:05 ET` passes for `target_date`, captures the gold reference price /
-            50¢ strike crossing once in `/app/data/daily_anchors.json` and reuses that fixed `$P_0$`
-            on all subsequent ticks of `target_date`.
+            50¢ strike crossing (`anchor_price_p0`) AND nearest directional `T`-strike
+            (`anchor_ticker`, `anchor_strike_val`, `anchor_initial_ask_cents`) once in
+            `/app/data/daily_anchors.json` and reuses that fixed `$P_0$` on all subsequent ticks.
+          - If a legacy/existing anchor record lacks `anchor_ticker`, automatically binds the nearest
+            `T`-strike to `anchor_price_p0` without altering `anchor_price_p0`.
           - On mid-session / mid-day boot (`> T-1 18:30 ET`) when no prior `$P_0$` exists for `target_date`,
             first queries `T-1 18:00 ET` session opening price with a strict 3-second timeout, and on
             unavailability falls back without crashing to current implied ATM with label `FALLBACK_LIVE_ATM`.
@@ -640,12 +655,46 @@ class AutoPilotScheduler:
         if not clean_date:
             return None
 
+        def _extract_anchor_strike_binding(ref_p0_val: float) -> Dict[str, Any]:
+            if not live_markets or ref_p0_val <= 0:
+                return {}
+            m_info = compute_live_p0_board_metrics(
+                live_markets,
+                predicted_dir=predicted_dir or "UP",
+                anchor_price_p0=ref_p0_val,
+            )
+            out_bind: Dict[str, Any] = {}
+            if m_info.get("anchor_ticker"):
+                out_bind["anchor_ticker"] = m_info["anchor_ticker"]
+            if m_info.get("anchor_strike_val") is not None:
+                out_bind["anchor_strike_val"] = m_info["anchor_strike_val"]
+            if predicted_dir and m_info.get("anchor_dir_ask_cents") is not None:
+                out_bind["anchor_initial_ask_cents"] = m_info["anchor_dir_ask_cents"]
+            elif m_info.get("anchor_dir_ask_cents") is not None:
+                out_bind.setdefault("anchor_initial_ask_cents", m_info["anchor_dir_ask_cents"])
+            return out_bind
+
         with self._file_lock:
             anchors = self._load_anchors()
             existing = anchors.get(clean_date)
             if isinstance(existing, dict):
                 ex_p0 = _clean_opt_num(existing.get("anchor_price_p0"), 2)
                 if ex_p0 is not None and ex_p0 > 0:
+                    need_tkr = not existing.get("anchor_ticker")
+                    need_ask = existing.get("anchor_initial_ask_cents") is None and bool(predicted_dir)
+                    if (need_tkr or need_ask) and live_markets:
+                        bind_patch = _extract_anchor_strike_binding(ex_p0)
+                        updated = False
+                        if need_tkr and bind_patch.get("anchor_ticker"):
+                            existing["anchor_ticker"] = bind_patch["anchor_ticker"]
+                            existing["anchor_strike_val"] = bind_patch.get("anchor_strike_val")
+                            updated = True
+                        if existing.get("anchor_initial_ask_cents") is None and bind_patch.get("anchor_initial_ask_cents") is not None:
+                            existing["anchor_initial_ask_cents"] = bind_patch["anchor_initial_ask_cents"]
+                            updated = True
+                        if updated:
+                            anchors[clean_date] = existing
+                            self._save_anchors(anchors)
                     return existing
 
         spot_est = _clean_opt_num(live_implied_spot, 2)
@@ -673,11 +722,15 @@ class AutoPilotScheduler:
         # Before T-1 18:05 ET: do not lock daily_anchors.json yet
         if now_et_dt < anchor_1805_et:
             if spot_est is not None and spot_est > 0:
+                preview_bind = _extract_anchor_strike_binding(spot_est)
                 return {
                     "target_date": clean_date,
                     "event_ticker": event_ticker,
                     "series_ticker": series_ticker,
                     "anchor_price_p0": spot_est,
+                    "anchor_ticker": preview_bind.get("anchor_ticker"),
+                    "anchor_strike_val": preview_bind.get("anchor_strike_val"),
+                    "anchor_initial_ask_cents": preview_bind.get("anchor_initial_ask_cents"),
                     "anchor_source": "PRE_1805_PREVIEW",
                     "locked": False,
                     "captured_at_utc": dt_now.isoformat(),
@@ -712,11 +765,16 @@ class AutoPilotScheduler:
         if chosen_p0 is None or chosen_p0 <= 0:
             return None
 
-        entry = {
+        p0_rounded = round(float(chosen_p0), 2)
+        strike_bind = _extract_anchor_strike_binding(p0_rounded)
+        entry: Dict[str, Any] = {
             "target_date": clean_date,
             "event_ticker": event_ticker,
             "series_ticker": series_ticker,
-            "anchor_price_p0": round(float(chosen_p0), 2),
+            "anchor_price_p0": p0_rounded,
+            "anchor_ticker": strike_bind.get("anchor_ticker"),
+            "anchor_strike_val": strike_bind.get("anchor_strike_val"),
+            "anchor_initial_ask_cents": strike_bind.get("anchor_initial_ask_cents"),
             "anchor_source": chosen_source,
             "locked": True,
             "captured_at_utc": dt_now.isoformat(),
@@ -730,10 +788,11 @@ class AutoPilotScheduler:
             anchors_latest[clean_date] = entry
             self._save_anchors(anchors_latest)
 
+        tkr_note = f" · استرایک لنگر: {entry['anchor_ticker']}" if entry.get("anchor_ticker") else ""
         self._push_event(
             "INFO",
-            f"لنگر مرجع روزانه P₀ برای {clean_date} ({event_ticker}) روی ${entry['anchor_price_p0']:,.2f} "
-            f"[{chosen_source}] در daily_anchors.json قفل شد.",
+            f"لنگر مرجع روزانه P₀ برای {clean_date} ({event_ticker}) روی ${entry['anchor_price_p0']:,.2f}"
+            f"{tkr_note} [{chosen_source}] در daily_anchors.json قفل شد.",
             now_utc=dt_now,
             timeframe="daily",
             target_date=clean_date,
@@ -1811,8 +1870,13 @@ class AutoPilotScheduler:
                 )
                 if rep_status == "WAITING_PULLBACK_ANTI_CHASE":
                     final_st = "T2_SKIPPED_ANTI_CHASE" if is_t2_rec else "SKIPPED_ANTI_CHASE"
+                    unlock_hint = (
+                        f"احتمال ضمنی لنگر به ≤ {P0_ANTI_CHASE_UNLOCK_CENTS:.0f}¢"
+                        if rep.get("volatility_source") == "KALSHI_LIVE_LADDER"
+                        else "قیمت به ≤ ۰.۴۵ ATR"
+                    )
                     reason_txt = (
-                        f"پایان پنجره ورود روز هدف {rep_tdate} ({cutoff_lbl}) بدون پولبک قیمت به ≤ ۰.۴۵ ATR "
+                        f"پایان پنجره ورود روز هدف {rep_tdate} ({cutoff_lbl}) بدون پولبک {unlock_hint} "
                         f"پس از فعال‌شدن قفل ضدتعقیب (Anti-Chase) ➔ {final_st}."
                     )
                 else:
@@ -1920,7 +1984,7 @@ class AutoPilotScheduler:
         t2_idem_key = f"{idem_key}:T2"
         two_tranche_cfg_on = (timeframe == "daily") and bool(cfg.get("anchor_two_tranche_enabled", True))
 
-        # Phase 2 Section 1: Compute 14d Gold ATR (clamped [18, 120], default 38) & lock daily P0 at/after T-1 18:05 ET
+        # Phase 2 / 2.5 Section 1: Compute 14d Gold ATR (Tier-3 fallback) & lock daily P0 + anchor_ticker at/after T-1 18:05 ET
         atr_14d = (
             self.compute_atr_14d(prof["id"], pq_path, target_date=target_date)
             if timeframe == "daily"
@@ -2006,6 +2070,7 @@ class AutoPilotScheduler:
                     "target_date": target_date,
                     "event_ticker": event_ticker,
                     "anchor_price_p0": (anchor_meta or {}).get("anchor_price_p0"),
+                    "anchor_ticker": (anchor_meta or {}).get("anchor_ticker"),
                     "atr_14d": atr_14d if timeframe == "daily" else None,
                     "message": (
                         f"قفل ضدتکرار چرخه کامل فعال است ({idem_key} · CYCLE_COMPLETE) — وضعیت ثبت‌شده قبلی: "
@@ -2018,16 +2083,86 @@ class AutoPilotScheduler:
 
         if not ignore_time_window:
             if is_before_window or is_weekly_off_hours:
+                pre_p0_metrics: Dict[str, Any] = {}
                 if timeframe == "daily" and anchor_meta:
+                    pre_dir = "UP"
+                    try:
+                        pre_ch, pre_ens, pre_chs, _ = self._resolve_chain_for_autopilot(
+                            profile_id=prof["id"],
+                            pq_path=pq_path,
+                            timeframe=timeframe,
+                            configured_chain_id=cfg["daily_chain_id"],
+                            target_date=target_date,
+                        )
+                        pre_fb = next(
+                            (c for c in pre_chs["chains"] if c.get("locked_builtin") and not c.get("is_ensemble")),
+                            pre_ch,
+                        )
+                        pre_steps = (
+                            pre_fb["steps"]
+                            if (pre_ch.get("is_empty") and not pre_ch.get("steps"))
+                            else pre_ch["steps"]
+                        )
+                        pre_ar = self.smart_engine.run_auto_for_target(
+                            profile_id=prof["id"],
+                            parquet_path=pq_path,
+                            conn=None,
+                            tbl="",
+                            target_date=target_date,
+                            chain_steps=pre_steps,
+                            min_samples=int(pre_ch.get("min_samples", 5)),
+                            max_cap=pre_ch.get("max_cap"),
+                            include_today=False,
+                            order_mode=str(pre_ch.get("order_mode") or "priority"),
+                            timeframe="daily",
+                            reference_chains=pre_chs["chains"],
+                            ensemble_id=pre_ens,
+                            consensus_sizing_enabled=bool(cfg["consensus_sizing_enabled"]),
+                        )
+                        pre_dir = str(pre_ar.get("predicted_dir") or "UP").upper()
+                    except Exception:
+                        pre_dir = "UP"
+
+                    anchor_meta = (
+                        self._resolve_or_lock_daily_anchor_p0(
+                            target_date=target_date,
+                            event_ticker=event_ticker,
+                            series_ticker=series_ticker,
+                            dt_now=dt_now,
+                            live_markets=open_ev.get("markets"),
+                            predicted_dir=pre_dir,
+                        )
+                        or anchor_meta
+                    )
+                    pre_p0_metrics = compute_live_p0_board_metrics(
+                        open_ev.get("markets"),
+                        predicted_dir=pre_dir,
+                        anchor_price_p0=anchor_meta.get("anchor_price_p0"),
+                        existing_anchor_ticker=anchor_meta.get("anchor_ticker"),
+                        fallback_atr_14d=atr_14d,
+                    )
+                    pre_spot = (
+                        _clean_opt_num(
+                            self.kalshi_manager._estimate_implied_spot_from_markets(open_ev.get("markets") or []),
+                            2,
+                        )
+                        or anchor_meta.get("anchor_price_p0")
+                    )
                     self._last_phase2_telemetry = {
                         "target_date": target_date,
                         "event_ticker": event_ticker,
                         "anchor_price_p0": anchor_meta.get("anchor_price_p0"),
+                        "anchor_ticker": pre_p0_metrics.get("anchor_ticker") or anchor_meta.get("anchor_ticker"),
+                        "anchor_strike_val": pre_p0_metrics.get("anchor_strike_val") or anchor_meta.get("anchor_strike_val"),
                         "anchor_source": anchor_meta.get("anchor_source"),
-                        "spot_price_now": anchor_meta.get("anchor_price_p0"),
+                        "spot_price_now": pre_spot,
+                        "p0_implied_cents": pre_p0_metrics.get("p0_implied_cents"),
+                        "live_implied_move_usd": pre_p0_metrics.get("live_implied_move_usd"),
+                        "volatility_source": pre_p0_metrics.get("volatility_source"),
+                        "liquid_strikes_count": pre_p0_metrics.get("liquid_strikes_count"),
                         "atr_14d": atr_14d,
                         "favorable_move_atr": 0.0,
-                        "predicted_dir": None,
+                        "predicted_dir": pre_dir,
                         "tranche_stage": cycle_state,
                         "anti_chase_active": False,
                         "updated_at_et": now_et_str,
@@ -2044,7 +2179,11 @@ class AutoPilotScheduler:
                     "target_date": target_date,
                     "event_ticker": event_ticker,
                     "anchor_price_p0": (anchor_meta or {}).get("anchor_price_p0"),
+                    "anchor_ticker": pre_p0_metrics.get("anchor_ticker") or (anchor_meta or {}).get("anchor_ticker"),
                     "anchor_source": (anchor_meta or {}).get("anchor_source"),
+                    "p0_implied_cents": pre_p0_metrics.get("p0_implied_cents"),
+                    "live_implied_move_usd": pre_p0_metrics.get("live_implied_move_usd"),
+                    "volatility_source": pre_p0_metrics.get("volatility_source"),
                     "atr_14d": atr_14d if timeframe == "daily" else None,
                     "window_start_et": _format_et_str(target_window_start_dt),
                     "window_cutoff_et": _format_et_str(target_window_cutoff_dt),
@@ -2191,18 +2330,28 @@ class AutoPilotScheduler:
         if board.get("updated_kalshi_targets"):
             kalshi_targets = board["updated_kalshi_targets"]
 
-        # If daily anchor P0 wasn't resolved earlier from open_ev markets, lock/resolve now from full board
-        if timeframe == "daily" and (not anchor_meta or not _clean_opt_num(anchor_meta.get("anchor_price_p0"), 2)):
-            anchor_meta = self._resolve_or_lock_daily_anchor_p0(
-                target_date=target_date,
-                event_ticker=event_ticker,
-                series_ticker=series_ticker,
-                dt_now=dt_now,
-                live_markets=board.get("markets"),
-                live_implied_spot=_clean_opt_num(board.get("implied_spot_price"), 2),
+        # Lock/resolve daily anchor P0 & backfill nearest `anchor_ticker` from full board markets
+        if timeframe == "daily":
+            had_prior_p0 = bool(anchor_meta and _clean_opt_num(anchor_meta.get("anchor_price_p0"), 2))
+            anchor_meta = (
+                self._resolve_or_lock_daily_anchor_p0(
+                    target_date=target_date,
+                    event_ticker=event_ticker,
+                    series_ticker=series_ticker,
+                    dt_now=dt_now,
+                    live_markets=board.get("markets"),
+                    live_implied_spot=_clean_opt_num(board.get("implied_spot_price"), 2),
+                    predicted_dir=predicted_dir,
+                )
+                or anchor_meta
             )
             newly_locked_p0 = _clean_opt_num((anchor_meta or {}).get("anchor_price_p0"), 2)
-            if newly_locked_p0 and newly_locked_p0 > 0 and abs(newly_locked_p0 - float(kalshi_targets.get("base_price") or 0.0)) > 0.05:
+            if (
+                not had_prior_p0
+                and newly_locked_p0
+                and newly_locked_p0 > 0
+                and abs(newly_locked_p0 - float(kalshi_targets.get("base_price") or 0.0)) > 0.05
+            ):
                 kalshi_targets = _recompute_targets(newly_locked_p0)
                 board = self.kalshi_manager.fetch_and_match_markets(
                     target_date=target_date,
@@ -2263,8 +2412,8 @@ class AutoPilotScheduler:
                 "message": unavail_msg,
             }
 
-        # Compute exact Phase 2 normalized directional move:
-        # `favorable_move_atr = d * (spot_now - anchor_p0) / atr_14d` (d = +1 for UP, -1 for DOWN)
+        # Compute Phase 2.5 Live P0 Board Metrics (`p0_implied_cents`, `anchor_ticker`, `live_implied_move_usd`)
+        # alongside Tier-3 Parquet ATR (`atr_14d` & `favorable_move_atr`)
         spot_now = _clean_opt_num(board.get("implied_spot_price"), 2) or _clean_num(
             board.get("base_price") or kalshi_targets.get("base_price"), 0.0, 2
         )
@@ -2279,6 +2428,48 @@ class AutoPilotScheduler:
             favorable_move_atr = round(dir_sign * (spot_now - anchor_p0) / atr_14d, 4)
         else:
             favorable_move_atr = 0.0
+
+        p0_board: Dict[str, Any] = (
+            compute_live_p0_board_metrics(
+                tradable_markets,
+                predicted_dir=predicted_dir,
+                anchor_price_p0=anchor_p0,
+                existing_anchor_ticker=(anchor_meta or {}).get("anchor_ticker"),
+                fallback_atr_14d=atr_14d,
+            )
+            if timeframe == "daily"
+            else {
+                "volatility_source": "PARQUET_ATR_FALLBACK",
+                "p0_implied_cents": None,
+                "live_implied_move_usd": atr_14d,
+                "anchor_ticker": None,
+                "anchor_strike_val": None,
+                "liquid_strikes_count": 0,
+            }
+        )
+        volatility_source = str(p0_board.get("volatility_source") or "PARQUET_ATR_FALLBACK")
+        p0_implied_cents = _clean_opt_num(p0_board.get("p0_implied_cents"), 2) if timeframe == "daily" else None
+        live_implied_move_usd = (
+            _clean_num(p0_board.get("live_implied_move_usd"), atr_14d, 2)
+            if timeframe == "daily"
+            else atr_14d
+        )
+        anchor_ticker = (
+            (p0_board.get("anchor_ticker") or (anchor_meta or {}).get("anchor_ticker"))
+            if timeframe == "daily"
+            else None
+        )
+        anchor_strike_val = (
+            _clean_opt_num(p0_board.get("anchor_strike_val") or (anchor_meta or {}).get("anchor_strike_val"), 2)
+            if timeframe == "daily"
+            else None
+        )
+        liquid_strikes_count = int(p0_board.get("liquid_strikes_count") or 0)
+        use_live_p0_cents = bool(
+            timeframe == "daily"
+            and volatility_source == "KALSHI_LIVE_LADDER"
+            and p0_implied_cents is not None
+        )
 
         active_idem_key = t2_idem_key if cycle_state == "TRANCHE_1_OPEN" else idem_key
         waiting_existing = next(
@@ -2312,12 +2503,19 @@ class AutoPilotScheduler:
             "tranche_label": "T2 (40%)" if cycle_state == "TRANCHE_1_OPEN" else "T1_FULL (100%)",
             "tranche_stage": "CYCLE_COMPLETE",
             "anchor_price_p0": round(float(anchor_p0), 2) if anchor_p0 else None,
+            "anchor_ticker": anchor_ticker,
+            "anchor_strike_val": anchor_strike_val,
             "anchor_source": anchor_source if timeframe == "daily" else None,
+            "p0_implied_cents": p0_implied_cents,
+            "live_implied_move_usd": live_implied_move_usd if timeframe == "daily" else None,
+            "volatility_source": volatility_source if timeframe == "daily" else None,
+            "liquid_strikes_count": liquid_strikes_count if timeframe == "daily" else None,
             "atr_14d": atr_14d if timeframe == "daily" else None,
             "spot_price_at_eval": round(float(spot_now), 2) if spot_now else None,
             "favorable_move_atr": favorable_move_atr if timeframe == "daily" else None,
             "anti_chase_triggered": bool(waiting_existing.get("anti_chase_triggered")) if waiting_existing else False,
             "gift_boost_triggered": False,
+            "shock_guard_active": False,
             "strategy_id": STRATEGY4_ID,
             "strategy_badge_fa": STRATEGY4_BADGE_FA,
             "is_locked_final": True,
@@ -2382,8 +2580,14 @@ class AutoPilotScheduler:
                 "target_date": target_date,
                 "event_ticker": event_ticker,
                 "anchor_price_p0": round(float(anchor_p0), 2) if anchor_p0 else None,
+                "anchor_ticker": anchor_ticker,
+                "anchor_strike_val": anchor_strike_val,
                 "anchor_source": anchor_source,
                 "spot_price_now": round(float(spot_now), 2) if spot_now else None,
+                "p0_implied_cents": p0_implied_cents,
+                "live_implied_move_usd": live_implied_move_usd,
+                "volatility_source": volatility_source,
+                "liquid_strikes_count": liquid_strikes_count,
                 "atr_14d": atr_14d,
                 "favorable_move_atr": favorable_move_atr,
                 "predicted_dir": predicted_dir,
@@ -2393,6 +2597,10 @@ class AutoPilotScheduler:
                 "anti_chase_active": anti_chase_on,
                 "anti_chase_max_atr": float(cfg.get("anti_chase_max_atr", 0.60)),
                 "gift_boost_atr": float(cfg.get("gift_boost_atr", 0.25)),
+                "p0_anti_chase_lock_cents": P0_ANTI_CHASE_LOCK_CENTS,
+                "p0_anti_chase_unlock_cents": P0_ANTI_CHASE_UNLOCK_CENTS,
+                "p0_gift_boost_min_cents": P0_GIFT_BOOST_MIN_CENTS,
+                "p0_gift_boost_max_cents": P0_GIFT_BOOST_MAX_CENTS,
                 "updated_at_et": now_et_str,
             }
 
@@ -2470,7 +2678,7 @@ class AutoPilotScheduler:
             }
         base_report["best_candidate_snapshot"] = best_cand_snap
 
-        # ---- Phase 2 Section 3: Anti-Chase ATR Guard + 2-Tranche Timing & Gift Boost ----
+        # ---- Phase 2.5 Section 2: Native P0-Implied-Cent Timing Gates + Tier-3 ATR Fallback ----
         sc = board.get("sizing_context") or {}
         sc_bankroll = float(sc.get("bankroll_usd") if sc.get("bankroll_usd") is not None else eff_max_budget)
         sc_rem_daily = float(
@@ -2505,14 +2713,20 @@ class AutoPilotScheduler:
             gift_boost_thr = float(cfg.get("gift_boost_atr", 0.25))
             w1 = float(cfg.get("tranche1_weight", 0.60))
             w2 = round(max(0.0, 1.0 - w1), 4)
+            p0_c = float(p0_implied_cents) if p0_implied_cents is not None else 50.0
 
             was_anti_chase_latched = bool(
                 (waiting_existing and (waiting_existing.get("anti_chase_triggered") or waiting_existing.get("status") == "WAITING_PULLBACK_ANTI_CHASE"))
                 or (cycle_state == "TRANCHE_1_OPEN" and primary_locked and primary_locked.get("t2_anti_chase_triggered"))
             )
-            is_anti_chase_blocked = (favorable_move_atr > anti_chase_max + 1e-9) or (
-                was_anti_chase_latched and favorable_move_atr > anti_chase_pullback + 1e-9
-            )
+            if use_live_p0_cents:
+                is_anti_chase_blocked = (p0_c > P0_ANTI_CHASE_LOCK_CENTS + 1e-9) or (
+                    was_anti_chase_latched and p0_c > P0_ANTI_CHASE_UNLOCK_CENTS + 1e-9
+                )
+            else:
+                is_anti_chase_blocked = (favorable_move_atr > anti_chase_max + 1e-9) or (
+                    was_anti_chase_latched and favorable_move_atr > anti_chase_pullback + 1e-9
+                )
 
             if is_anti_chase_blocked:
                 cutoff_lbl = _format_et_str(target_window_cutoff_dt)
@@ -2520,11 +2734,18 @@ class AutoPilotScheduler:
                 if is_past_cutoff and not ignore_time_window:
                     ac_status = "T2_SKIPPED_ANTI_CHASE" if cycle_state == "TRANCHE_1_OPEN" else "SKIPPED_ANTI_CHASE"
                     ac_locked = True
-                    ac_reason = (
-                        f"قفل ضدتعقیب (Anti-Chase): طلا از لنگر P₀=${anchor_p0:,.2f} به ${spot_now:,.2f} جابه‌جا شده "
-                        f"(favorable_move_atr={favorable_move_atr:+.2f} ATR > {anti_chase_pullback:.2f} ATR · ATR₁₄=${atr_14d:.2f}) "
-                        f"و تا پایان پنجره ({cutoff_lbl}) پولبک نزد ➔ {ac_status}."
-                    )
+                    if use_live_p0_cents:
+                        ac_reason = (
+                            f"قفل ضدتعقیب بومی کالشی (Anti-Chase): احتمال ضمنی لنگر P₀=${anchor_p0:,.2f} به "
+                            f"{p0_c:.1f}¢ رسیده (> {P0_ANTI_CHASE_UNLOCK_CENTS:.0f}¢ · دامنه نوسان زنده: ${live_implied_move_usd:.2f}) "
+                            f"و تا پایان پنجره ({cutoff_lbl}) به ≤ {P0_ANTI_CHASE_UNLOCK_CENTS:.0f}¢ پولبک نزد ➔ {ac_status}."
+                        )
+                    else:
+                        ac_reason = (
+                            f"قفل ضدتعقیب (Anti-Chase Tier-3 ATR): طلا از لنگر P₀=${anchor_p0:,.2f} به ${spot_now:,.2f} جابه‌جا شده "
+                            f"(favorable_move_atr={favorable_move_atr:+.2f} ATR > {anti_chase_pullback:.2f} ATR · ATR₁₄=${atr_14d:.2f}) "
+                            f"و تا پایان پنجره ({cutoff_lbl}) پولبک نزد ➔ {ac_status}."
+                        )
                     base_report["closed_at_utc"] = now_iso
                     base_report["closed_at_et"] = now_et_str
                     base_report["tranche_stage"] = "CYCLE_COMPLETE"
@@ -2535,11 +2756,19 @@ class AutoPilotScheduler:
                 else:
                     ac_status = "WAITING_PULLBACK_ANTI_CHASE"
                     ac_locked = False
-                    ac_reason = (
-                        f"قفل ضدتعقیب (Anti-Chase) فعال شد: حرکت هم‌جهت طلا از P₀=${anchor_p0:,.2f} به ${spot_now:,.2f} "
-                        f"معادل {favorable_move_atr:+.2f} ATR است (سقف مجاز: {anti_chase_max:.2f} ATR · ATR₁₄=${atr_14d:.2f}). "
-                        f"{tr_lbl_fa} مسدود شد و تا {cutoff_lbl} فقط در صورت پولبک به ≤ {anti_chase_pullback:.2f} ATR اجازه ورود دارد."
-                    )
+                    base_report["tranche_stage"] = cycle_state
+                    if use_live_p0_cents:
+                        ac_reason = (
+                            f"قفل ضدتعقیب بومی کالشی (Anti-Chase) فعال شد: احتمال ضمنی لنگر P₀=${anchor_p0:,.2f} "
+                            f"برابر {p0_c:.1f}¢ است (سقف مجاز: {P0_ANTI_CHASE_LOCK_CENTS:.0f}¢ · دامنه نوسان زنده: ${live_implied_move_usd:.2f}). "
+                            f"{tr_lbl_fa} مسدود شد و تا {cutoff_lbl} فقط در صورت پولبک به ≤ {P0_ANTI_CHASE_UNLOCK_CENTS:.0f}¢ اجازه ورود دارد."
+                        )
+                    else:
+                        ac_reason = (
+                            f"قفل ضدتعقیب (Anti-Chase Tier-3 ATR) فعال شد: حرکت هم‌جهت طلا از P₀=${anchor_p0:,.2f} به ${spot_now:,.2f} "
+                            f"معادل {favorable_move_atr:+.2f} ATR است (سقف مجاز: {anti_chase_max:.2f} ATR · ATR₁₄=${atr_14d:.2f}). "
+                            f"{tr_lbl_fa} مسدود شد و تا {cutoff_lbl} فقط در صورت پولبک به ≤ {anti_chase_pullback:.2f} ATR اجازه ورود دارد."
+                        )
                     if cycle_state == "TRANCHE_1_OPEN" and primary_locked is not None:
                         primary_locked["t2_anti_chase_triggered"] = True
                         primary_locked["t2_status"] = "WAITING_PULLBACK_ANTI_CHASE"
@@ -2570,21 +2799,90 @@ class AutoPilotScheduler:
                     "target_date": target_date,
                     "event_ticker": event_ticker,
                     "anchor_price_p0": anchor_p0,
+                    "anchor_ticker": anchor_ticker,
                     "spot_price_now": spot_now,
+                    "p0_implied_cents": p0_implied_cents,
+                    "live_implied_move_usd": live_implied_move_usd,
+                    "volatility_source": volatility_source,
                     "atr_14d": atr_14d,
                     "favorable_move_atr": favorable_move_atr,
                     "message": ac_reason,
                 }
 
             if was_anti_chase_latched:
-                pullback_msg = (
-                    f"پولبک قیمت طلا به favorable_move_atr={favorable_move_atr:+.2f} ATR (≤ {anti_chase_pullback:.2f} ATR) "
-                    f"تایید شد — قفل ضدتعقیب (Anti-Chase) باز شد."
-                )
+                if use_live_p0_cents:
+                    pullback_msg = (
+                        f"پولبک احتمال ضمنی لنگر به P₀ Implied={p0_c:.1f}¢ (≤ {P0_ANTI_CHASE_UNLOCK_CENTS:.0f}¢) "
+                        f"تایید شد — قفل ضدتعقیب (Anti-Chase) باز شد."
+                    )
+                else:
+                    pullback_msg = (
+                        f"پولبک قیمت طلا به favorable_move_atr={favorable_move_atr:+.2f} ATR (≤ {anti_chase_pullback:.2f} ATR) "
+                        f"تایید شد — قفل ضدتعقیب (Anti-Chase) باز شد."
+                    )
                 base_report["anti_chase_triggered"] = False
                 base_report["decision_log"].append(f"[{now_et_str}] {pullback_msg}")
                 if cycle_state == "TRANCHE_1_OPEN" and primary_locked is not None:
                     primary_locked["t2_anti_chase_triggered"] = False
+
+            # Extreme Adverse News Shock Guard (`p0_implied_cents < 18.0¢` when NO_POSITION):
+            # Never fire Gift Boost or enter blindly into an extreme `< 18¢` adverse shock against the signal!
+            if use_live_p0_cents and cycle_state == "NO_POSITION" and p0_c < P0_GIFT_BOOST_MIN_CENTS - 1e-9:
+                cutoff_lbl = _format_et_str(target_window_cutoff_dt)
+                if is_past_cutoff and not ignore_time_window:
+                    sh_status = "SKIPPED_NO_EDGE"
+                    sh_locked = True
+                    base_report["tranche_stage"] = "CYCLE_COMPLETE"
+                    base_report["closed_at_utc"] = now_iso
+                    base_report["closed_at_et"] = now_et_str
+                    sh_reason = (
+                        f"شوک خبری خلاف‌روند افراطی (P₀ Implied = {p0_c:.1f}¢ < {P0_GIFT_BOOST_MIN_CENTS:.0f}¢) "
+                        f"تا پایان پنجره ({cutoff_lbl}) تثبیت نشد ➔ {sh_status}."
+                    )
+                else:
+                    sh_status = "WAITING_FOR_EDGE"
+                    sh_locked = False
+                    base_report["tranche_stage"] = "NO_POSITION"
+                    sh_reason = (
+                        f"شوک خبری خلاف‌روند افراطی (P₀ Implied = {p0_c:.1f}¢ < {P0_GIFT_BOOST_MIN_CENTS:.0f}¢): "
+                        f"عدم اجرای Gift Boost و انتظار تا {cutoff_lbl} برای بازگشت به بازه امن [{P0_GIFT_BOOST_MIN_CENTS:.0f}¢..{P0_ANTI_CHASE_LOCK_CENTS:.0f}¢]."
+                    )
+                base_report["shock_guard_active"] = True
+                base_report["gift_boost_triggered"] = False
+                base_report["status"] = sh_status
+                base_report["status_label_fa"] = STATUS_LABELS_FA[sh_status]
+                base_report["exit_reason_fa"] = sh_reason
+                base_report["is_locked_final"] = sh_locked
+                base_report["decision_log"].append(f"[{now_et_str}] {sh_reason}")
+                self._upsert_report(reports, base_report)
+                _update_live_phase2_telemetry(False, "CYCLE_COMPLETE" if sh_locked else "NO_POSITION")
+                self._push_event(
+                    "WARN",
+                    f"{event_ticker} ({target_date}): {sh_reason}",
+                    now_utc=dt_now,
+                    timeframe=timeframe,
+                    target_date=target_date,
+                    event_ticker=event_ticker,
+                )
+                return {
+                    "action": sh_status,
+                    "status": sh_status,
+                    "in_target_window": in_target_window,
+                    "tranche_stage": "CYCLE_COMPLETE" if sh_locked else "NO_POSITION",
+                    "gift_boost_triggered": False,
+                    "shock_guard_active": True,
+                    "report_id": report_id,
+                    "target_date": target_date,
+                    "event_ticker": event_ticker,
+                    "anchor_price_p0": anchor_p0,
+                    "anchor_ticker": anchor_ticker,
+                    "p0_implied_cents": p0_implied_cents,
+                    "live_implied_move_usd": live_implied_move_usd,
+                    "volatility_source": volatility_source,
+                    "atr_14d": atr_14d,
+                    "favorable_move_atr": favorable_move_atr,
+                    "message": sh_reason,
+                }
 
             t_date_obj = datetime.date.fromisoformat(target_date)
             t_minus_1_obj = t_date_obj - datetime.timedelta(days=1)
@@ -2601,7 +2899,8 @@ class AutoPilotScheduler:
                 t_date_obj.year, t_date_obj.month, t_date_obj.day, 8, 35, 0, tzinfo=NY_TZ
             )
 
-            near_p0_tol = max(15.0, 0.50 * atr_14d)
+            active_move_span_usd = live_implied_move_usd if use_live_p0_cents else atr_14d
+            near_p0_tol = max(15.0, 0.50 * active_move_span_usd)
 
             def _has_near_p0_qualifying_strike() -> bool:
                 req_ev = max(0.15, min_ev_d)
@@ -2628,8 +2927,25 @@ class AutoPilotScheduler:
                 return False
 
             if cycle_state == "NO_POSITION":
-                # 1) Counter-Trend Gift Boost (`favorable_move_atr <= -0.25`) -> immediate 100% T1_FULL!
-                if favorable_move_atr <= -gift_boost_thr + 1e-9:
+                is_gift_boost = (
+                    (P0_GIFT_BOOST_MIN_CENTS - 1e-9 <= p0_c <= P0_GIFT_BOOST_MAX_CENTS + 1e-9)
+                    if use_live_p0_cents
+                    else (favorable_move_atr <= -gift_boost_thr + 1e-9)
+                )
+                is_comex_full_ok = (
+                    (
+                        p0_c <= P0_COMEX_DIRECT_MAX_CENTS + 1e-9
+                        or (p0_c <= P0_ANTI_CHASE_LOCK_CENTS + 1e-9 and _has_near_p0_qualifying_strike())
+                    )
+                    if use_live_p0_cents
+                    else (
+                        favorable_move_atr <= 0.35 + 1e-9
+                        or (favorable_move_atr <= anti_chase_max + 1e-9 and _has_near_p0_qualifying_strike())
+                    )
+                )
+
+                # 1) Counter-Trend Gift Boost (`18.0¢ <= p0_implied_cents <= 38.0¢` or `<= -0.25 ATR` fallback) -> immediate 100% T1_FULL!
+                if is_gift_boost:
                     tranche_code = "T1_FULL"
                     tranche_label = "T1_FULL (100% · Gift Boost)"
                     next_tranche_stage = "CYCLE_COMPLETE"
@@ -2637,7 +2953,9 @@ class AutoPilotScheduler:
                     tranche_max_spread_c = max_spread_c
                     gift_boost_triggered = True
                     tranche_timing_note = (
-                        f"جهش هدیه خلاف‌روند (Gift Boost: {favorable_move_atr:+.2f} ATR ≤ -{gift_boost_thr:.2f} ATR) ➔ ورود ۱۰۰٪ T1_FULL"
+                        f"جهش هدیه آسیایی (Gift Boost: P₀ Implied={p0_c:.1f}¢ ∈ [{P0_GIFT_BOOST_MIN_CENTS:.0f}¢..{P0_GIFT_BOOST_MAX_CENTS:.0f}¢]) ➔ ورود ۱۰۰٪ T1_FULL"
+                        if use_live_p0_cents
+                        else f"جهش هدیه خلاف‌روند (Gift Boost: {favorable_move_atr:+.2f} ATR ≤ -{gift_boost_thr:.2f} ATR) ➔ ورود ۱۰۰٪ T1_FULL"
                     )
                 # 2) Small effective budget `< $18` -> 100% single tranche T1_FULL
                 elif cycle_effective_budget < MIN_TWO_TRANCHE_BUDGET_USD:
@@ -2650,28 +2968,32 @@ class AutoPilotScheduler:
                         f"بودجه مؤثر (${cycle_effective_budget:.2f} < ${MIN_TWO_TRANCHE_BUDGET_USD:.0f}) ➔ اجرای یک‌جای ۱۰۰٪ T1_FULL"
                     )
                 # 3) Daytime COMEX simultaneous entry (`now_et >= T 08:35 ET`) when COMEX T2 rule is also met
-                elif now_et_dt >= comex_start_et and (
-                    favorable_move_atr <= 0.35 + 1e-9
-                    or (favorable_move_atr <= anti_chase_max + 1e-9 and _has_near_p0_qualifying_strike())
-                ):
+                elif now_et_dt >= comex_start_et and is_comex_full_ok:
                     tranche_code = "T1_FULL"
                     tranche_label = "T1_FULL (100%)"
                     next_tranche_stage = "CYCLE_COMPLETE"
                     tranche_budget_usd = cycle_effective_budget
                     tranche_max_spread_c = max_spread_c
                     tranche_timing_note = (
-                        f"ورود هم‌زمان سشن COMEX ({favorable_move_atr:+.2f} ATR) ➔ اجرای ۱۰۰٪ T1_FULL"
+                        f"ورود هم‌زمان سشن COMEX (P₀ Implied={p0_c:.1f}¢) ➔ اجرای ۱۰۰٪ T1_FULL"
+                        if use_live_p0_cents
+                        else f"ورود هم‌زمان سشن COMEX ({favorable_move_atr:+.2f} ATR) ➔ اجرای ۱۰۰٪ T1_FULL"
                     )
-                # 4) Standard Overnight / Pre-COMEX Tranche 1 (`60%`) -> sets `TRANCHE_1_OPEN`
+                # 4) Standard Overnight / Pre-COMEX Tranche 1 (`60%`, `38.0 < p0_implied_cents <= 68.0`) -> sets `TRANCHE_1_OPEN`
                 else:
                     tranche_code = "T1"
                     tranche_label = f"T1 ({int(round(w1 * 100))}%)"
                     next_tranche_stage = "TRANCHE_1_OPEN"
                     tranche_budget_usd = round(cycle_effective_budget * w1, 2)
                     tranche_max_spread_c = min(max_spread_c, 8) if now_et_dt < t1_2100_et else max_spread_c
+                    metric_lbl = (
+                        f"P₀ Implied={p0_c:.1f}¢"
+                        if use_live_p0_cents
+                        else f"{favorable_move_atr:+.2f} ATR"
+                    )
                     tranche_timing_note = (
                         f"قسط اول {tranche_label} روی لنگر P₀=${anchor_p0:,.2f} "
-                        f"({favorable_move_atr:+.2f} ATR · سقف اسپرد {tranche_max_spread_c}¢)"
+                        f"({metric_lbl} · سقف اسپرد {tranche_max_spread_c}¢)"
                     )
             else:
                 # `cycle_state == "TRANCHE_1_OPEN"` -> Evaluate Tranche 2 (`40%`)
@@ -2724,11 +3046,20 @@ class AutoPilotScheduler:
                                 if min_ask_c <= cur_a_int <= max_ask_c and discount_cents >= 6:
                                     anchor_discount_ok = True
 
-                    london_pullback_ok = (favorable_move_atr <= 0.10 + 1e-9) or anchor_discount_ok
+                    london_pullback_ok = (
+                        (p0_c <= P0_LONDON_PULLBACK_MAX_CENTS + 1e-9 or anchor_discount_ok)
+                        if use_live_p0_cents
+                        else (favorable_move_atr <= 0.10 + 1e-9 or anchor_discount_ok)
+                    )
                     if not london_pullback_ok:
+                        lon_metric_txt = (
+                            f"P₀ Implied={p0_c:.1f}¢ > {P0_LONDON_PULLBACK_MAX_CENTS:.0f}¢"
+                            if use_live_p0_cents
+                            else f"favorable_move_atr={favorable_move_atr:+.2f} ATR > +0.10 ATR"
+                        )
                         wait_lon_msg = (
                             f"قسط اول باز است (TRANCHE_1_OPEN) — در پنجره لندن (۰۲:۳۰–۰۴:۳۰ ET) هنوز پولبک Judas Swing رخ نداده "
-                            f"(favorable_move_atr={favorable_move_atr:+.2f} ATR > +0.10 ATR و تخفیف استرایک لنگر {discount_cents:+}¢ < ۶¢)."
+                            f"({lon_metric_txt} و تخفیف استرایک لنگر {discount_cents:+}¢ < ۶¢)."
                         )
                         _update_live_phase2_telemetry(False, "TRANCHE_1_OPEN", "WAITING_LONDON_PULLBACK")
                         return {
@@ -2739,28 +3070,47 @@ class AutoPilotScheduler:
                             "target_date": target_date,
                             "event_ticker": event_ticker,
                             "anchor_price_p0": anchor_p0,
+                            "anchor_ticker": anchor_ticker,
+                            "p0_implied_cents": p0_implied_cents,
+                            "live_implied_move_usd": live_implied_move_usd,
+                            "volatility_source": volatility_source,
                             "atr_14d": atr_14d,
                             "favorable_move_atr": favorable_move_atr,
                             "message": wait_lon_msg,
                         }
+                    lon_tag = f"P₀ Implied={p0_c:.1f}¢" if use_live_p0_cents else f"{favorable_move_atr:+.2f} ATR"
                     tranche_timing_note = (
                         f"شکار قسط دوم {tranche_label} در پولبک Judas Swing لندن "
-                        f"({favorable_move_atr:+.2f} ATR"
+                        f"({lon_tag}"
                         + (f" · تخفیف لنگر -{discount_cents}¢" if anchor_discount_ok else "")
                         + ")"
                     )
                 elif in_comex_ny:
-                    comex_ok = (favorable_move_atr <= 0.35 + 1e-9) or (
-                        favorable_move_atr <= anti_chase_max + 1e-9 and _has_near_p0_qualifying_strike()
+                    comex_ok = (
+                        (
+                            p0_c <= P0_COMEX_DIRECT_MAX_CENTS + 1e-9
+                            or (p0_c <= P0_ANTI_CHASE_LOCK_CENTS + 1e-9 and _has_near_p0_qualifying_strike())
+                        )
+                        if use_live_p0_cents
+                        else (
+                            favorable_move_atr <= 0.35 + 1e-9
+                            or (favorable_move_atr <= anti_chase_max + 1e-9 and _has_near_p0_qualifying_strike())
+                        )
                     )
                     if not comex_ok:
+                        cmx_metric_txt = (
+                            f"P₀ Implied={p0_c:.1f}¢ > {P0_COMEX_DIRECT_MAX_CENTS:.0f}¢"
+                            if use_live_p0_cents
+                            else f"{favorable_move_atr:+.2f} ATR > 0.35 ATR"
+                        )
                         wait_cmx_msg = (
-                            f"قسط اول باز است — در سشن COMEX حرکت فعلی ({favorable_move_atr:+.2f} ATR > 0.35 ATR) است "
+                            f"قسط اول باز است — در سشن COMEX حرکت فعلی ({cmx_metric_txt}) است "
                             f"و استرایک معتبری نزدیک P₀=${anchor_p0:,.2f} با EV/$ ≥ +15% در بازه [14¢..62¢] یافت نشد؛ منتظر پولبک."
                         )
                         base_report["tranche_number"] = 2
                         base_report["tranche_code"] = "T2"
                         base_report["tranche_label"] = tranche_label
+                        base_report["tranche_stage"] = "TRANCHE_1_OPEN"
                         base_report["status"] = "WAITING_FOR_EDGE"
                         base_report["status_label_fa"] = STATUS_LABELS_FA["WAITING_FOR_EDGE"]
                         base_report["exit_reason_fa"] = wait_cmx_msg
@@ -2777,12 +3127,17 @@ class AutoPilotScheduler:
                             "target_date": target_date,
                             "event_ticker": event_ticker,
                             "anchor_price_p0": anchor_p0,
+                            "anchor_ticker": anchor_ticker,
+                            "p0_implied_cents": p0_implied_cents,
+                            "live_implied_move_usd": live_implied_move_usd,
+                            "volatility_source": volatility_source,
                             "atr_14d": atr_14d,
                             "favorable_move_atr": favorable_move_atr,
                             "message": wait_cmx_msg,
                         }
+                    cmx_tag = f"P₀ Implied={p0_c:.1f}¢" if use_live_p0_cents else f"{favorable_move_atr:+.2f} ATR"
                     tranche_timing_note = (
-                        f"اجرای قسط دوم {tranche_label} در نقدینگی صبح COMEX نیویورک ({favorable_move_atr:+.2f} ATR)"
+                        f"اجرای قسط دوم {tranche_label} در نقدینگی صبح COMEX نیویورک ({cmx_tag})"
                     )
                 else:
                     wait_t2_msg = (
@@ -2799,6 +3154,10 @@ class AutoPilotScheduler:
                         "target_date": target_date,
                         "event_ticker": event_ticker,
                         "anchor_price_p0": anchor_p0,
+                        "anchor_ticker": anchor_ticker,
+                        "p0_implied_cents": p0_implied_cents,
+                        "live_implied_move_usd": live_implied_move_usd,
+                        "volatility_source": volatility_source,
                         "atr_14d": atr_14d,
                         "favorable_move_atr": favorable_move_atr,
                         "message": wait_t2_msg,
@@ -2904,6 +3263,10 @@ class AutoPilotScheduler:
                 "target_date": target_date,
                 "event_ticker": event_ticker,
                 "anchor_price_p0": anchor_p0 if timeframe == "daily" else None,
+                "anchor_ticker": anchor_ticker,
+                "p0_implied_cents": p0_implied_cents,
+                "live_implied_move_usd": live_implied_move_usd if timeframe == "daily" else None,
+                "volatility_source": volatility_source if timeframe == "daily" else None,
                 "atr_14d": atr_14d if timeframe == "daily" else None,
                 "favorable_move_atr": favorable_move_atr if timeframe == "daily" else None,
                 "message": reason,
@@ -3144,6 +3507,10 @@ class AutoPilotScheduler:
             "tranche_stage": next_tranche_stage,
             "gift_boost_triggered": gift_boost_triggered,
             "anchor_price_p0": anchor_p0 if timeframe == "daily" else None,
+            "anchor_ticker": anchor_ticker,
+            "p0_implied_cents": p0_implied_cents,
+            "live_implied_move_usd": live_implied_move_usd if timeframe == "daily" else None,
+            "volatility_source": volatility_source if timeframe == "daily" else None,
             "atr_14d": atr_14d if timeframe == "daily" else None,
             "favorable_move_atr": favorable_move_atr if timeframe == "daily" else None,
             "target_date": target_date,
@@ -3518,10 +3885,42 @@ class AutoPilotScheduler:
             or _clean_opt_num(live_snap.get("anchor_price_p0"), 2)
             or _clean_opt_num((t1_rep or {}).get("anchor_price_p0") or (t1_rep or {}).get("base_price"), 2)
         )
+        anchor_tkr_val = (
+            (anchor_entry or {}).get("anchor_ticker")
+            or live_snap.get("anchor_ticker")
+            or (t2_rep or t1_rep or {}).get("anchor_ticker")
+        )
+        anchor_strike_val = (
+            _clean_opt_num((anchor_entry or {}).get("anchor_strike_val"), 2)
+            or _clean_opt_num(live_snap.get("anchor_strike_val"), 2)
+            or _clean_opt_num((t2_rep or t1_rep or {}).get("anchor_strike_val"), 2)
+        )
         anchor_src_val = (
             (anchor_entry or {}).get("anchor_source")
             or live_snap.get("anchor_source")
             or (t1_rep or {}).get("anchor_source")
+        )
+        p0_cents_val = _clean_opt_num(
+            live_snap.get("p0_implied_cents")
+            if live_snap.get("target_date") == active_date and live_snap.get("p0_implied_cents") is not None
+            else ((t2_rep or t1_rep or {}).get("p0_implied_cents")),
+            2,
+        )
+        live_move_val = _clean_opt_num(
+            live_snap.get("live_implied_move_usd")
+            if live_snap.get("target_date") == active_date and live_snap.get("live_implied_move_usd") is not None
+            else ((t2_rep or t1_rep or {}).get("live_implied_move_usd")),
+            2,
+        )
+        vol_src_val = (
+            live_snap.get("volatility_source")
+            if live_snap.get("target_date") == active_date and live_snap.get("volatility_source")
+            else ((t2_rep or t1_rep or {}).get("volatility_source") or "PARQUET_ATR_FALLBACK")
+        )
+        liq_cnt_val = (
+            int(live_snap["liquid_strikes_count"])
+            if live_snap.get("target_date") == active_date and live_snap.get("liquid_strikes_count") is not None
+            else int((t2_rep or t1_rep or {}).get("liquid_strikes_count") or 0)
         )
         fav_atr_val = _clean_opt_num(
             live_snap.get("favorable_move_atr")
@@ -3547,8 +3946,14 @@ class AutoPilotScheduler:
             or (anchor_entry or {}).get("event_ticker")
             or (t1_rep or {}).get("event_ticker"),
             "anchor_price_p0": anchor_p0_val,
+            "anchor_ticker": anchor_tkr_val,
+            "anchor_strike_val": anchor_strike_val,
             "anchor_source": anchor_src_val,
             "spot_price_now": spot_now_val,
+            "p0_implied_cents": p0_cents_val,
+            "live_implied_move_usd": live_move_val if live_move_val is not None else atr_val,
+            "volatility_source": vol_src_val,
+            "liquid_strikes_count": liq_cnt_val,
             "atr_14d": atr_val,
             "favorable_move_atr": fav_atr_val,
             "predicted_dir": live_snap.get("predicted_dir") or (t1_rep or {}).get("predicted_dir"),
@@ -3565,6 +3970,10 @@ class AutoPilotScheduler:
             "anti_chase_max_atr": float(cfg.get("anti_chase_max_atr", 0.60)),
             "anti_chase_pullback_atr": 0.45,
             "gift_boost_atr": float(cfg.get("gift_boost_atr", 0.25)),
+            "p0_anti_chase_lock_cents": P0_ANTI_CHASE_LOCK_CENTS,
+            "p0_anti_chase_unlock_cents": P0_ANTI_CHASE_UNLOCK_CENTS,
+            "p0_gift_boost_min_cents": P0_GIFT_BOOST_MIN_CENTS,
+            "p0_gift_boost_max_cents": P0_GIFT_BOOST_MAX_CENTS,
             "updated_at_et": live_snap.get("updated_at_et") or now_et_str,
         }
 
@@ -3597,7 +4006,7 @@ class AutoPilotScheduler:
             today_cycle_label_fa = "ربات خاموش است"
         elif any(r.get("status") == "WAITING_PULLBACK_ANTI_CHASE" for r in today_autopilot):
             today_cycle_state = "WAITING_PULLBACK_ANTI_CHASE"
-            today_cycle_label_fa = "🛡️ قفل ضدتعقیب (Anti-Chase) فعال · منتظر پولبک ≤ ۰.۴۵ ATR"
+            today_cycle_label_fa = "🛡️ قفل ضدتعقیب (Anti-Chase) فعال · منتظر پولبک ≤ ۶۳¢"
         elif any(
             r.get("status") in EXECUTED_POSITION_STATUSES and r.get("tranche_stage") == "TRANCHE_1_OPEN"
             for r in today_autopilot

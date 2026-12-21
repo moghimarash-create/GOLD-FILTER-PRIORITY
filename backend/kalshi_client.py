@@ -771,11 +771,318 @@ def evaluate_strike_on_twins(
     return yes_wins, no_wins, fair_yes_prob, fair_no_prob
 
 
+MIN_LIVE_IMPLIED_MOVE_USD = 15.0
+MAX_LIVE_IMPLIED_MOVE_USD = 130.0
+MAX_P0_BOARD_SPREAD_CENTS = 14.0
+
+
+def compute_live_p0_board_metrics(
+    markets: Optional[List[Dict[str, Any]]],
+    *,
+    predicted_dir: str = "UP",
+    anchor_price_p0: Optional[float] = None,
+    existing_anchor_ticker: Optional[str] = None,
+    fallback_atr_14d: float = 38.0,
+    max_quote_spread_cents: float = MAX_P0_BOARD_SPREAD_CENTS,
+) -> Dict[str, Any]:
+    """
+    Phase 2.5 Native Kalshi Gold Ladder Engine (`P0 Implied Cents + Live Ladder Implied Move`):
+      1. Outlier-Resistant Liquidity Filter:
+         - Keeps ONLY open/tradable directional `T`-strikes (`Above-Below`; rejects `B`-bracket `between` markets)
+           whose quotes satisfy `1 <= bid <= ask <= 99` and `ask - bid <= max_quote_spread_cents` (default `14¢`).
+         - Computes `dir_mid_cents` (`yes_mid` for `UP`, `no_mid` for `DOWN`) and `dir_ask_cents`.
+      2. Anchor Strike Binding (`anchor_ticker`, `anchor_strike_val`, `anchor_dir_ask_cents`):
+         - Resolves the nearest directional `T`-strike to `anchor_price_p0` (preserving `existing_anchor_ticker`
+           when already locked on `/app/data/daily_anchors.json`).
+      3. Exact Linear Interpolation of `p0_implied_cents` at `$P_0$`:
+         - Linearly interpolates `dir_mid_cents` between the bracketing liquid strikes `K_low <= P_0 <= K_high`
+           in `[1.0, 99.0]` cents (eliminating Gold's `$10` strike-step quantization error).
+         - Clamps cleanly to the boundary liquid strike's probability if `$P_0$` lies outside `[K_min, K_max]`
+           (zero division impossible).
+      4. Live Ladder Implied Move (`live_implied_move_usd`) & `Tier-3 Fallback`:
+         - Extracts 25th/75th percentile strikes (`yes_mid = 75¢ -> K_75` and `yes_mid = 25¢ -> K_25`) via
+           piecewise-linear crossing or `[15¢..85¢]` logit-slope regression across liquid strikes:
+           `live_implied_move_usd = clamp(|K_25 - K_75| * 1.15, 15.0, 130.0)` (`volatility_source = "KALSHI_LIVE_LADDER"`).
+         - Falls back gracefully to `fallback_atr_14d` (`volatility_source = "PARQUET_ATR_FALLBACK"`) ONLY when
+           fewer than 2 liquid `T`-strikes exist on the board.
+    """
+    is_up = str(predicted_dir or "UP").strip().upper() != "DOWN"
+    clean_dir = "UP" if is_up else "DOWN"
+    rec_side = "YES" if is_up else "NO"
+    safe_fallback_atr = round(max(15.0, min(130.0, float(fallback_atr_14d or 38.0))), 2)
+    spread_cap = float(max_quote_spread_cents if max_quote_spread_cents is not None else MAX_P0_BOARD_SPREAD_CENTS)
+
+    by_strike_liquid: Dict[float, Dict[str, Any]] = {}
+    all_directional_t: List[Dict[str, Any]] = []
+
+    for raw_m in markets or []:
+        if not isinstance(raw_m, dict):
+            continue
+        if raw_m.get("is_tradable") is False:
+            continue
+        raw_status = str(raw_m.get("status") or "").strip().lower()
+        if raw_status and raw_status not in ("open", "active", "trading"):
+            continue
+        if not is_directional_threshold_market(raw_m):
+            continue
+
+        # Support both normalized market dicts and raw Kalshi V2 dicts seamlessly
+        if "yes_bid_cents" in raw_m and "yes_ask_cents" in raw_m and "strike_type" in raw_m:
+            nm = raw_m
+        else:
+            nm = KalshiTradingManager._normalize_market_dict(raw_m)
+            if not is_directional_threshold_market(nm):
+                continue
+
+        st_type = str(nm.get("strike_type") or "greater").strip().lower()
+        if st_type in ("less", "less_or_equal"):
+            k_raw = nm.get("cap_strike") if nm.get("cap_strike") is not None else nm.get("floor_strike")
+        else:
+            k_raw = nm.get("floor_strike") if nm.get("floor_strike") is not None else nm.get("cap_strike")
+
+        if k_raw is None:
+            m_tkr = re.search(r"-T(\d+(?:\.\d+)?)$", str(nm.get("ticker") or "").strip().upper())
+            if m_tkr:
+                k_raw = float(m_tkr.group(1))
+        try:
+            k_val = round(float(k_raw), 2) if k_raw is not None else 0.0
+        except (TypeError, ValueError):
+            k_val = 0.0
+        if k_val <= 0.0 or math.isnan(k_val) or math.isinf(k_val):
+            continue
+
+        yb = nm.get("yes_bid_cents")
+        ya = nm.get("yes_ask_cents")
+        nb = nm.get("no_bid_cents")
+        na = nm.get("no_ask_cents")
+        if yb is None and na is not None:
+            yb = round(100.0 - float(na), 2)
+        if ya is None and nb is not None:
+            ya = round(100.0 - float(nb), 2)
+        if nb is None and ya is not None:
+            nb = round(100.0 - float(ya), 2)
+        if na is None and yb is not None:
+            na = round(100.0 - float(yb), 2)
+
+        tkr_str = str(nm.get("ticker") or "").strip()
+        yb_f = float(yb) if yb is not None else None
+        ya_f = float(ya) if ya is not None else None
+        nb_f = float(nb) if nb is not None else None
+        na_f = float(na) if na is not None else None
+
+        if st_type in ("less", "less_or_equal"):
+            # Convert `< K` market to uniform `>= K` orientation for curve interpolation
+            above_bid_f, above_ask_f = nb_f, na_f
+            below_bid_f, below_ask_f = yb_f, ya_f
+        else:
+            above_bid_f, above_ask_f = yb_f, ya_f
+            below_bid_f, below_ask_f = nb_f, na_f
+
+        dir_bid_f = above_bid_f if is_up else below_bid_f
+        dir_ask_f = above_ask_f if is_up else below_ask_f
+        raw_spread = (
+            round(dir_ask_f - dir_bid_f, 2)
+            if (dir_bid_f is not None and dir_ask_f is not None)
+            else 999.0
+        )
+
+        cand_info: Dict[str, Any] = {
+            "ticker": tkr_str,
+            "strike_val": k_val,
+            "strike_type": st_type,
+            "yes_above_bid_cents": above_bid_f,
+            "yes_above_ask_cents": above_ask_f,
+            "yes_above_mid_cents": (
+                round((above_bid_f + above_ask_f) / 2.0, 4)
+                if (above_bid_f is not None and above_ask_f is not None)
+                else None
+            ),
+            "dir_bid_cents": round(dir_bid_f, 2) if dir_bid_f is not None else None,
+            "dir_ask_cents": round(dir_ask_f, 2) if dir_ask_f is not None else None,
+            "dir_mid_cents": (
+                round((dir_bid_f + dir_ask_f) / 2.0, 4)
+                if (dir_bid_f is not None and dir_ask_f is not None)
+                else None
+            ),
+            "spread_cents": raw_spread,
+        }
+        all_directional_t.append(cand_info)
+
+        # Strict Rule 1.1 Liquidity & Outlier Filter: `1 <= bid <= ask <= 99` and `ask - bid <= 14`
+        if (
+            dir_bid_f is None
+            or dir_ask_f is None
+            or above_bid_f is None
+            or above_ask_f is None
+            or dir_bid_f < 1.0 - 1e-9
+            or dir_ask_f > 99.0 + 1e-9
+            or dir_bid_f > dir_ask_f + 1e-9
+            or (dir_ask_f - dir_bid_f) > spread_cap + 1e-9
+        ):
+            continue
+
+        prev_k = by_strike_liquid.get(k_val)
+        if prev_k is None or raw_spread < prev_k["spread_cents"]:
+            by_strike_liquid[k_val] = cand_info
+
+    liquid_pts = [by_strike_liquid[k] for k in sorted(by_strike_liquid.keys())]
+
+    # Resolve reference P0 (explicit locked P0 if provided, else 50¢ crossing of liquid strikes)
+    ref_p0: Optional[float] = None
+    if anchor_price_p0 is not None:
+        try:
+            p0_clean = round(float(anchor_price_p0), 2)
+            if p0_clean > 0 and not math.isnan(p0_clean) and not math.isinf(p0_clean):
+                ref_p0 = p0_clean
+        except (TypeError, ValueError):
+            ref_p0 = None
+
+    if ref_p0 is None and liquid_pts:
+        for idx in range(len(liquid_pts) - 1):
+            lo_pt, hi_pt = liquid_pts[idx], liquid_pts[idx + 1]
+            y_lo = float(lo_pt["yes_above_mid_cents"])
+            y_hi = float(hi_pt["yes_above_mid_cents"])
+            if y_lo >= 50.0 >= y_hi and y_lo > y_hi:
+                frac_50 = (y_lo - 50.0) / (y_lo - y_hi)
+                ref_p0 = round(lo_pt["strike_val"] + frac_50 * (hi_pt["strike_val"] - lo_pt["strike_val"]), 2)
+                break
+        if ref_p0 is None:
+            closest_50 = min(liquid_pts, key=lambda p: abs(float(p["yes_above_mid_cents"]) - 50.0))
+            ref_p0 = round(float(closest_50["strike_val"]), 2)
+
+    # Rule 1.2: Nearest directional T-strike to `anchor_price_p0` (`anchor_ticker`, `anchor_strike_val`, `anchor_dir_ask_cents`)
+    anchor_item: Optional[Dict[str, Any]] = None
+    clean_existing_tkr = (existing_anchor_ticker or "").strip()
+    if clean_existing_tkr:
+        anchor_item = next(
+            (p for p in liquid_pts if p["ticker"] == clean_existing_tkr),
+            next((p for p in all_directional_t if p["ticker"] == clean_existing_tkr), None),
+        )
+    if anchor_item is None and ref_p0 is not None:
+        search_pool = liquid_pts if liquid_pts else all_directional_t
+        if search_pool:
+            anchor_item = min(
+                search_pool,
+                key=lambda p: (abs(float(p["strike_val"]) - ref_p0), float(p["spread_cents"])),
+            )
+
+    # Rule 1.3: Exact linear interpolation of `p0_implied_cents` at `ref_p0` in `[1.0, 99.0]`
+    p0_implied_cents: Optional[float] = None
+    if ref_p0 is not None and liquid_pts:
+        if len(liquid_pts) == 1 or ref_p0 <= liquid_pts[0]["strike_val"] + 1e-9:
+            raw_p0_c = float(liquid_pts[0]["dir_mid_cents"])
+        elif ref_p0 >= liquid_pts[-1]["strike_val"] - 1e-9:
+            raw_p0_c = float(liquid_pts[-1]["dir_mid_cents"])
+        else:
+            raw_p0_c = float(liquid_pts[-1]["dir_mid_cents"])
+            for idx in range(len(liquid_pts) - 1):
+                lo_pt = liquid_pts[idx]
+                hi_pt = liquid_pts[idx + 1]
+                k_lo = float(lo_pt["strike_val"])
+                k_hi = float(hi_pt["strike_val"])
+                if k_lo - 1e-9 <= ref_p0 <= k_hi + 1e-9:
+                    dk = k_hi - k_lo
+                    c_lo = float(lo_pt["dir_mid_cents"])
+                    c_hi = float(hi_pt["dir_mid_cents"])
+                    if abs(dk) <= 1e-9:
+                        raw_p0_c = (c_lo + c_hi) / 2.0
+                    else:
+                        w = (ref_p0 - k_lo) / dk
+                        raw_p0_c = c_lo + w * (c_hi - c_lo)
+                    break
+        p0_implied_cents = round(max(1.0, min(99.0, raw_p0_c)), 2)
+
+    # Rule 1.4: Live Ladder Implied Move (`|K_25 - K_75| * 1.15` clamped `[15.0, 130.0]`) vs Tier-3 Parquet ATR Fallback
+    k_75: Optional[float] = None
+    k_25: Optional[float] = None
+    if len(liquid_pts) < 2:
+        volatility_source = "PARQUET_ATR_FALLBACK"
+        live_implied_move_usd = safe_fallback_atr
+    else:
+        volatility_source = "KALSHI_LIVE_LADDER"
+
+        def _interp_crossing_yes_cents(target_yes_c: float) -> Optional[float]:
+            for idx in range(len(liquid_pts) - 1):
+                k_a = float(liquid_pts[idx]["strike_val"])
+                y_a = float(liquid_pts[idx]["yes_above_mid_cents"])
+                k_b = float(liquid_pts[idx + 1]["strike_val"])
+                y_b = float(liquid_pts[idx + 1]["yes_above_mid_cents"])
+                if (y_a - target_yes_c) * (y_b - target_yes_c) <= 0.0 and abs(y_a - y_b) > 1e-6:
+                    frac = (target_yes_c - y_a) / (y_b - y_a)
+                    return k_a + frac * (k_b - k_a)
+            return None
+
+        k_75 = _interp_crossing_yes_cents(75.0)
+        k_25 = _interp_crossing_yes_cents(25.0)
+
+        if k_75 is None or k_25 is None:
+            # Logit-slope regression across liquid strikes in `[15¢..85¢]` (or full liquid set if <2 in 15..85¢)
+            interior_pts = [
+                p for p in liquid_pts if 15.0 - 1e-9 <= float(p["yes_above_mid_cents"]) <= 85.0 + 1e-9
+            ]
+            reg_pool = interior_pts if len(interior_pts) >= 2 else liquid_pts
+            ks: List[float] = []
+            logits: List[float] = []
+            for p in reg_pool:
+                prob = max(0.01, min(0.99, float(p["yes_above_mid_cents"]) / 100.0))
+                ks.append(float(p["strike_val"]))
+                logits.append(math.log(prob / (1.0 - prob)))
+
+            mean_k = sum(ks) / len(ks)
+            mean_l = sum(logits) / len(logits)
+            denom_k = sum((kv - mean_k) ** 2 for kv in ks)
+            cov_kl = sum((kv - mean_k) * (lv - mean_l) for kv, lv in zip(ks, logits))
+            slope_dl_dk = (cov_kl / denom_k) if denom_k > 1e-9 else 0.0
+
+            if abs(slope_dl_dk) > 1e-6:
+                ln3 = math.log(3.0)
+                if k_75 is None:
+                    k_75 = mean_k + (ln3 - mean_l) / slope_dl_dk
+                if k_25 is None:
+                    k_25 = mean_k + (-ln3 - mean_l) / slope_dl_dk
+
+        if k_75 is not None and k_25 is not None:
+            raw_move = abs(k_25 - k_75) * 1.15
+            live_implied_move_usd = round(
+                max(MIN_LIVE_IMPLIED_MOVE_USD, min(MAX_LIVE_IMPLIED_MOVE_USD, raw_move)),
+                2,
+            )
+        else:
+            # Degenerate flat ladder (all strikes identical mid): clamp fallback ATR inside [15.0, 130.0]
+            live_implied_move_usd = round(
+                max(MIN_LIVE_IMPLIED_MOVE_USD, min(MAX_LIVE_IMPLIED_MOVE_USD, safe_fallback_atr)),
+                2,
+            )
+
+    return {
+        "volatility_source": volatility_source,
+        "predicted_dir": clean_dir,
+        "recommended_side": rec_side,
+        "anchor_price_p0": ref_p0,
+        "p0_implied_cents": p0_implied_cents,
+        "live_implied_move_usd": live_implied_move_usd,
+        "k_75": round(k_75, 2) if k_75 is not None else None,
+        "k_25": round(k_25, 2) if k_25 is not None else None,
+        "anchor_ticker": anchor_item["ticker"] if (anchor_item and anchor_item.get("ticker")) else (clean_existing_tkr or None),
+        "anchor_strike_val": anchor_item["strike_val"] if anchor_item else None,
+        "anchor_dir_ask_cents": anchor_item["dir_ask_cents"] if anchor_item else None,
+        "anchor_dir_mid_cents": (
+            round(float(anchor_item["dir_mid_cents"]), 2)
+            if (anchor_item and anchor_item.get("dir_mid_cents") is not None)
+            else None
+        ),
+        "liquid_strikes_count": len(liquid_pts),
+        "liquid_strikes": liquid_pts,
+    }
+
+
 class KalshiTradingManager:
     """
     Thread-safe Kalshi Trade API v2 Client, Public Market Board Cache, Empirical Twin Strike Matcher,
     Dry-Run Paper Blotter, and Live V2 Execution Manager.
     """
+
+    compute_live_p0_board_metrics = staticmethod(compute_live_p0_board_metrics)
 
     def __init__(self, data_dir: Path, cache_ttl_sec: float = 8.0) -> None:
         self.data_dir = data_dir

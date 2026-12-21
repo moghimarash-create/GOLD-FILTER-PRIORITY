@@ -1310,8 +1310,14 @@ export interface AutoPilotPhase2Telemetry {
   target_date: string;
   event_ticker?: string | null;
   anchor_price_p0: number | null;
+  anchor_ticker?: string | null;
+  anchor_strike_val?: number | null;
   anchor_source?: string | null;
   spot_price_now?: number | null;
+  p0_implied_cents?: number | null;
+  live_implied_move_usd?: number | null;
+  volatility_source?: 'KALSHI_LIVE_LADDER' | 'PARQUET_ATR_FALLBACK' | string | null;
+  liquid_strikes_count?: number;
   atr_14d: number;
   favorable_move_atr: number | null;
   predicted_dir?: 'UP' | 'DOWN' | string | null;
@@ -1328,6 +1334,10 @@ export interface AutoPilotPhase2Telemetry {
   anti_chase_max_atr: number;
   anti_chase_pullback_atr: number;
   gift_boost_atr: number;
+  p0_anti_chase_lock_cents?: number;
+  p0_anti_chase_unlock_cents?: number;
+  p0_gift_boost_min_cents?: number;
+  p0_gift_boost_max_cents?: number;
   updated_at_et?: string | null;
 }
 
@@ -1486,12 +1496,19 @@ export interface DailyPositionReport {
   tranche_stage?: 'NO_POSITION' | 'TRANCHE_1_OPEN' | 'CYCLE_COMPLETE' | string | null;
   t2_status?: string | null;
   anchor_price_p0?: number | null;
+  anchor_ticker?: string | null;
+  anchor_strike_val?: number | null;
   anchor_source?: string | null;
+  p0_implied_cents?: number | null;
+  live_implied_move_usd?: number | null;
+  volatility_source?: 'KALSHI_LIVE_LADDER' | 'PARQUET_ATR_FALLBACK' | string | null;
+  liquid_strikes_count?: number | null;
   atr_14d?: number | null;
   spot_price_at_eval?: number | null;
   favorable_move_atr?: number | null;
   anti_chase_triggered?: boolean;
   gift_boost_triggered?: boolean;
+  shock_guard_active?: boolean;
   strategy_id?: string;
   strategy_badge_fa?: string;
   is_locked_final: boolean;

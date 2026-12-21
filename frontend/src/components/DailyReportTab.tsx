@@ -26,8 +26,10 @@ import {
   AutoPilotMinConsensus,
   AutoPilotStatusResponse,
   DailyPositionReport,
+  DailyReportLeg,
   DailyReportsKpiSummary,
   PriorityChain,
+  STRATEGY4_BADGE_FA,
   TimeframeMode,
 } from '../types';
 import { CollapsibleBox } from './CollapsibleBox';
@@ -83,6 +85,47 @@ function formatSignedPct(val: number | null | undefined): string {
   return `${sign}${val.toFixed(2)}%`;
 }
 
+function resolveLegStrategy4Meta(lg: DailyReportLeg): {
+  evPct: number;
+  tpContracts: number;
+  runnerContracts: number;
+  isFreeRoll: boolean;
+} {
+  let evPct = 0;
+  if (typeof lg.ev_per_dollar_pct === 'number' && Number.isFinite(lg.ev_per_dollar_pct)) {
+    evPct = lg.ev_per_dollar_pct;
+  } else if (typeof lg.ev_per_dollar === 'number' && Number.isFinite(lg.ev_per_dollar)) {
+    evPct = lg.ev_per_dollar * 100;
+  } else {
+    const contracts = Math.max(1, Number(lg.contracts) || 1);
+    const cEff =
+      (Number(lg.entry_price_cents) || 0) / 100 +
+      (Number(lg.fee_dollars) || 0) / contracts;
+    const qModel = (Number(lg.fair_cents) || 0) / 100;
+    evPct = cEff > 0 ? ((qModel - cEff) / cEff) * 100 : 0;
+  }
+
+  const totalContracts = Math.max(0, Number(lg.contracts) || 0);
+  const tpContracts =
+    typeof lg.tp_sell_contracts === 'number' && Number.isFinite(lg.tp_sell_contracts)
+      ? Math.max(0, Math.min(totalContracts, lg.tp_sell_contracts))
+      : lg.auto_tp_cents
+      ? totalContracts
+      : 0;
+  const runnerContracts =
+    typeof lg.runner_contracts === 'number' && Number.isFinite(lg.runner_contracts)
+      ? Math.max(0, lg.runner_contracts)
+      : Math.max(0, totalContracts - tpContracts);
+  const isFreeRoll =
+    (lg.freeroll_sell_count ?? 0) > 0 ||
+    lg.exit_strategy === 'FREEROLL_PARTIAL_PLUS_RUNNER' ||
+    lg.exit_strategy === 'FREEROLL_FULL_LEG1' ||
+    (lg.role === 'safe_anchor' && tpContracts > 0) ||
+    (tpContracts > 0 && runnerContracts > 0);
+
+  return { evPct, tpContracts, runnerContracts, isFreeRoll };
+}
+
 function formatLiveNyClock(offsetMs: number): string {
   const dt = new Date(Date.now() + offsetMs);
   try {
@@ -107,6 +150,8 @@ function statusBadgeStyle(status: string): string {
   switch (status) {
     case 'OPEN':
       return 'bg-sky-100 text-sky-950 border-sky-300';
+    case 'FREEROLL_RUNNER':
+      return 'bg-indigo-100 text-indigo-950 border-indigo-300';
     case 'TP_HIT':
       return 'bg-emerald-100 text-emerald-950 border-emerald-400';
     case 'SETTLED_WIN':
@@ -436,6 +481,12 @@ export const DailyReportTab: React.FC<Props> = ({
         title="🤖 مرکز فرماندهی و زمان‌بندی ربات اتوپایلوت (۱۰۰٪ خودکار بدون کلیک)"
         summaryPills={
           <>
+            <span
+              data-testid="autopilot-strategy4-badge"
+              className="inline-flex items-center gap-1 rounded-md border border-indigo-300 bg-indigo-50 text-indigo-950 px-2 py-0.5 text-[10px] font-extrabold"
+            >
+              {statusData?.strategy_badge_fa || STRATEGY4_BADGE_FA}
+            </span>
             <span
               data-testid="autopilot-status-pill"
               className={`inline-flex items-center gap-1.5 rounded-md border px-2 py-0.5 text-[11px] font-extrabold ${botActiveState.cls}`}
@@ -845,7 +896,7 @@ export const DailyReportTab: React.FC<Props> = ({
                   }
                   className="accent-amber-600 h-3.5 w-3.5"
                 />
-                <span>ثبت خودکار Auto-TP در ارزش منصفانه</span>
+                <span>ثبت خودکار خروج Free-Roll و سقف محافظ سود (۷۸¢–۹۰¢)</span>
               </label>
 
               <label className="flex items-center gap-1.5 font-bold text-slate-700 cursor-pointer">
@@ -862,6 +913,12 @@ export const DailyReportTab: React.FC<Props> = ({
                 />
                 <span>همگام‌سازی خودکار روزانه Google Sheet</span>
               </label>
+            </div>
+
+            <div className="rounded-lg border border-indigo-200 bg-indigo-50/75 px-2.5 py-1.5 text-[10px] font-bold text-indigo-950 leading-relaxed">
+              بازه ورود قفل‌شده: <span className="font-mono ltr-num">14¢–62¢</span> · حداقل{' '}
+              <span className="font-mono ltr-num">EV/$: +15%</span> · ورود LIVE:{' '}
+              <span className="font-mono ltr-num">Maker-First</span>
             </div>
           </div>
         </div>
@@ -1069,9 +1126,17 @@ export const DailyReportTab: React.FC<Props> = ({
         icon={<FileSpreadsheet className="h-4 w-4 text-amber-700" />}
         title="📋 دفتر گزارش کامل روزانه پوزیشن‌ها و اسنپ‌شات سیگنال‌ها"
         summaryPills={
-          <span className="rounded bg-slate-200 text-slate-900 px-2 py-0.5 font-mono text-[10px] font-extrabold ltr-num">
-            {reports.length} گزارش
-          </span>
+          <>
+            <span
+              data-testid="daily-report-table-strategy4-badge"
+              className="rounded border border-indigo-300 bg-indigo-50 text-indigo-950 px-2 py-0.5 text-[10px] font-extrabold"
+            >
+              {statusData?.strategy_badge_fa || STRATEGY4_BADGE_FA}
+            </span>
+            <span className="rounded bg-slate-200 text-slate-900 px-2 py-0.5 font-mono text-[10px] font-extrabold ltr-num">
+              {reports.length} گزارش
+            </span>
+          </>
         }
         headerRight={
           <div className="flex flex-wrap items-center gap-1.5">
@@ -1178,9 +1243,9 @@ export const DailyReportTab: React.FC<Props> = ({
                   <th className="px-2 py-2">ساعت ثبت (ET) و منبع</th>
                   <th className="px-2.5 py-2">فرمول و توافق اعضا</th>
                   <th className="px-2.5 py-2 text-center">سیگنال و تارگت میانه TP2 (روی P₀ ورود)</th>
-                  <th className="px-2 py-2 text-center">ضریب سایز و باربل</th>
-                  <th className="px-2.5 py-2">استرایک‌ها و تعداد قرارداد</th>
-                  <th className="px-2 py-2 text-center">هزینه کل و Auto-TP</th>
+                  <th className="px-2 py-2 text-center">ضریب سایز و هیبرید</th>
+                  <th className="px-2.5 py-2">استرایک‌ها، EV/$ و قراردادها</th>
+                  <th className="px-2 py-2 text-center">هزینه کل، Free-Roll و Runner</th>
                   <th className="px-2.5 py-2 text-center">وضعیت / نحوه خروج</th>
                   <th className="px-2.5 py-2 text-center">سود و زیان خالص ($ و ROI %)</th>
                 </tr>
@@ -1190,7 +1255,7 @@ export const DailyReportTab: React.FC<Props> = ({
                   const isExp = expandedReportId === rep.report_id;
                   const isUp = rep.predicted_dir === 'UP';
                   const cs = rep.consensus_sizing;
-                  const splitFa = toPersianDigits(cs?.barbell_split_label || '70/30');
+                  const splitFa = toPersianDigits(cs?.barbell_split_label || '50/30/20');
                   const effMult = cs?.effective_multiplier ?? 1.0;
                   const isClosed =
                     rep.status === 'TP_HIT' ||
@@ -1209,6 +1274,22 @@ export const DailyReportTab: React.FC<Props> = ({
                     rep.status === 'MARKET_DATA_UNAVAILABLE';
                   const isDeletingThis = deletingReportId === rep.report_id;
                   const displayPnl = isClosed ? rep.realized_pnl_usd : rep.net_pnl_usd;
+                  const legMetas = rep.legs.map((lg) => ({
+                    lg,
+                    meta: resolveLegStrategy4Meta(lg),
+                  }));
+                  const totalFreeRollContracts = legMetas.reduce(
+                    (acc, item) =>
+                      acc + (item.meta.isFreeRoll ? item.meta.tpContracts : 0),
+                    0
+                  );
+                  const totalRunnerContracts = legMetas.reduce(
+                    (acc, item) => acc + item.meta.runnerContracts,
+                    0
+                  );
+                  const firstFreeRollLeg = legMetas.find(
+                    (item) => item.meta.isFreeRoll && item.meta.tpContracts > 0
+                  );
 
                   return (
                     <React.Fragment key={rep.report_id}>
@@ -1317,26 +1398,34 @@ export const DailyReportTab: React.FC<Props> = ({
                           )}
                         </td>
 
-                        {/* 5. Consensus Multiplier & Barbell Split */}
+                        {/* 5. Consensus Multiplier & Adaptive Hybrid Split */}
                         <td className="px-2 py-2.5 text-center whitespace-nowrap">
                           <div className="font-mono text-xs font-extrabold text-slate-900 ltr-num">
                             {effMult.toFixed(2)}x
                           </div>
                           <div className="text-[10px] font-bold text-amber-900">
-                            باربل {splitFa}
+                            هیبرید {splitFa}
                           </div>
+                          {rep.legs.length > 0 && (
+                            <div className="text-[9px] font-bold text-indigo-800 mt-0.5">
+                              {toPersianDigits(rep.legs.length)} پله فعال
+                            </div>
+                          )}
                         </td>
 
-                        {/* 6. Strikes & Contracts */}
+                        {/* 6. Strikes, EV/$ % & Contracts (1..3 legs) */}
                         <td className="px-2.5 py-2.5 whitespace-nowrap">
-                          {rep.legs.length > 0 ? (
+                          {legMetas.length > 0 ? (
                             <div className="space-y-0.5">
-                              {rep.legs.map((lg) => (
+                              {legMetas.map(({ lg, meta }, legIdx) => (
                                 <div
-                                  key={`${rep.report_id}-${lg.ticker}-${lg.role}`}
+                                  key={`${rep.report_id}-${lg.ticker}-${lg.role}-${legIdx}`}
                                   dir="ltr"
                                   className="font-mono text-[11px] text-slate-900 ltr-num flex items-center gap-1"
                                 >
+                                  <span className="text-[9px] font-extrabold text-slate-400">
+                                    L{legIdx + 1}
+                                  </span>
                                   <span className="font-extrabold">{lg.contracts}×</span>
                                   <span
                                     className={`px-1 rounded text-[9px] font-extrabold ${
@@ -1349,6 +1438,16 @@ export const DailyReportTab: React.FC<Props> = ({
                                   </span>
                                   <span className="font-semibold">{lg.strike_display}</span>
                                   <span className="text-slate-500">@{lg.entry_price_cents}¢</span>
+                                  <span
+                                    className={`px-1 rounded text-[9px] font-extrabold ${
+                                      meta.evPct >= 15
+                                        ? 'bg-teal-50 text-teal-900 border border-teal-200'
+                                        : 'bg-slate-100 text-slate-700'
+                                    }`}
+                                  >
+                                    EV/$:{meta.evPct >= 0 ? '+' : ''}
+                                    {meta.evPct.toFixed(1)}%
+                                  </span>
                                 </div>
                               ))}
                             </div>
@@ -1358,7 +1457,15 @@ export const DailyReportTab: React.FC<Props> = ({
                               <span dir="ltr" className="font-mono ltr-num">
                                 {rep.best_candidate_snapshot.strike_display} (
                                 {rep.best_candidate_snapshot.net_edge_cents >= 0 ? '+' : ''}
-                                {rep.best_candidate_snapshot.net_edge_cents.toFixed(1)}¢)
+                                {rep.best_candidate_snapshot.net_edge_cents.toFixed(1)}¢
+                                {typeof rep.best_candidate_snapshot.ev_per_dollar_pct ===
+                                  'number' &&
+                                  ` · EV/$:${
+                                    rep.best_candidate_snapshot.ev_per_dollar_pct >= 0
+                                      ? '+'
+                                      : ''
+                                  }${rep.best_candidate_snapshot.ev_per_dollar_pct.toFixed(1)}%`}
+                                )
                               </span>
                             </div>
                           ) : (
@@ -1366,20 +1473,34 @@ export const DailyReportTab: React.FC<Props> = ({
                           )}
                         </td>
 
-                        {/* 7. Total Cost & Auto-TP */}
+                        {/* 7. Total Cost, Free-Roll Sell Count & Runner Count */}
                         <td className="px-2 py-2.5 text-center whitespace-nowrap font-mono ltr-num">
-                          {rep.legs.length > 0 ? (
-                            <>
+                          {legMetas.length > 0 ? (
+                            <div className="space-y-0.5">
                               <div className="font-extrabold text-slate-950">
                                 ${rep.total_cost_usd.toFixed(2)}
                               </div>
-                              <div className="text-[10px] text-amber-800 font-bold">
-                                TP:{' '}
-                                {rep.legs
-                                  .map((l) => (l.auto_tp_cents ? `${l.auto_tp_cents}¢` : '—'))
-                                  .join(' / ')}
-                              </div>
-                            </>
+                              {totalFreeRollContracts > 0 ? (
+                                <div className="text-[10px] font-extrabold text-amber-900 bg-amber-50 border border-amber-200 rounded px-1.5 py-0.2 inline-block">
+                                  Free-Roll: {totalFreeRollContracts}×
+                                  {firstFreeRollLeg?.lg.auto_tp_cents
+                                    ? ` @${firstFreeRollLeg.lg.auto_tp_cents}¢`
+                                    : ''}
+                                </div>
+                              ) : (
+                                <div className="text-[10px] text-amber-800 font-bold">
+                                  TP:{' '}
+                                  {rep.legs
+                                    .map((l) => (l.auto_tp_cents ? `${l.auto_tp_cents}¢` : '—'))
+                                    .join(' / ')}
+                                </div>
+                              )}
+                              {totalRunnerContracts > 0 && (
+                                <div className="text-[10px] font-extrabold text-indigo-900 bg-indigo-50 border border-indigo-200 rounded px-1.5 py-0.2 block">
+                                  Runner: {totalRunnerContracts}× → $1.00
+                                </div>
+                              )}
+                            </div>
                           ) : (
                             <span className="text-slate-400">$0.00</span>
                           )}
@@ -1588,39 +1709,55 @@ export const DailyReportTab: React.FC<Props> = ({
                               {/* Section C: Strike Order Legs Breakdown Table */}
                               {rep.legs && rep.legs.length > 0 && (
                                 <div className="rounded-lg border border-slate-200 bg-white overflow-hidden">
-                                  <div className="px-3 py-2 bg-slate-100 border-b border-slate-200 font-extrabold text-slate-800">
-                                    جدول ریز پایه‌های سفارش و استرایک‌های کالشی ({rep.legs.length} پایه)
+                                  <div className="px-3 py-2 bg-slate-100 border-b border-slate-200 flex flex-wrap items-center justify-between gap-2 font-extrabold text-slate-800">
+                                    <span>
+                                      جدول ریز پایه‌های سفارش و استرایک‌های کالشی ({rep.legs.length} پله)
+                                    </span>
+                                    <span className="rounded border border-indigo-300 bg-indigo-50 text-indigo-950 px-2 py-0.5 text-[10px]">
+                                      {rep.strategy_badge_fa || STRATEGY4_BADGE_FA}
+                                    </span>
                                   </div>
                                   <div className="overflow-x-auto">
                                     <table className="w-full text-[11px] text-right" dir="rtl">
                                       <thead className="bg-slate-50 border-b border-slate-200 font-bold text-slate-700">
                                         <tr>
-                                          <th className="px-2.5 py-1.5">نقش پایه و تیکر رسمی کالشی</th>
+                                          <th className="px-2.5 py-1.5">نقش پله و تیکر رسمی کالشی</th>
                                           <th className="px-2 py-1.5 text-center">سمت</th>
                                           <th className="px-2 py-1.5 text-center">تعداد (خام ← تعدیل)</th>
                                           <th className="px-2 py-1.5 text-center">خرید (¢)</th>
                                           <th className="px-2 py-1.5 text-center">Fair Value ¢ (x/N)</th>
-                                          <th className="px-2 py-1.5 text-center">Net Edge ¢</th>
+                                          <th className="px-2 py-1.5 text-center">Net Edge ¢ و EV/$</th>
                                           <th className="px-2 py-1.5 text-center">کارمزد / کل ($)</th>
-                                          <th className="px-2 py-1.5 text-center">Auto-TP ¢</th>
+                                          <th className="px-2 py-1.5 text-center">فروش Free-Roll / Auto-TP</th>
+                                          <th className="px-2 py-1.5 text-center">Runner آزاد تا تسویه</th>
                                           <th className="px-2 py-1.5 text-center">Bid فعلی / خروج</th>
                                           <th className="px-2.5 py-1.5 text-center">وضعیت و PnL پایه</th>
                                         </tr>
                                       </thead>
                                       <tbody className="divide-y divide-slate-100">
                                         {rep.legs.map((lg, lIdx) => {
+                                          const legMeta = resolveLegStrategy4Meta(lg);
                                           const legClosed =
                                             lg.leg_status === 'TP_HIT' ||
                                             lg.leg_status === 'SETTLED_WIN' ||
                                             lg.leg_status === 'SETTLED_LOSS';
-                                          const legPnl = legClosed
-                                            ? lg.realized_pnl_usd
-                                            : lg.unrealized_pnl_usd;
+                                          const legPnl =
+                                            lg.leg_status === 'FREEROLL_RUNNER'
+                                              ? (lg.realized_pnl_usd || 0) +
+                                                (lg.unrealized_pnl_usd || 0)
+                                              : legClosed
+                                              ? lg.realized_pnl_usd
+                                              : lg.unrealized_pnl_usd;
                                           return (
                                             <tr key={`${lg.ticker}-${lIdx}`}>
                                               <td className="px-2.5 py-1.5">
                                                 <div className="font-extrabold text-slate-900">
                                                   {lg.role_label}
+                                                  {lg.bucket_label ? (
+                                                    <span className="mr-1 font-mono text-[10px] text-slate-500 ltr-num">
+                                                      [{lg.bucket_label}]
+                                                    </span>
+                                                  ) : null}
                                                 </div>
                                                 <div dir="ltr" className="font-mono text-[10px] text-sky-800 ltr-num">
                                                   {lg.ticker} ({lg.strike_display})
@@ -1659,15 +1796,39 @@ export const DailyReportTab: React.FC<Props> = ({
                                                 </span>
                                               </td>
                                               <td className="px-2 py-1.5 text-center font-mono font-bold text-emerald-800 ltr-num">
-                                                {lg.net_edge_cents >= 0 ? '+' : ''}
-                                                {lg.net_edge_cents.toFixed(1)}¢
+                                                <div>
+                                                  {lg.net_edge_cents >= 0 ? '+' : ''}
+                                                  {lg.net_edge_cents.toFixed(1)}¢
+                                                </div>
+                                                <div className="text-[10px] text-teal-900">
+                                                  EV/$:{legMeta.evPct >= 0 ? '+' : ''}
+                                                  {legMeta.evPct.toFixed(1)}%
+                                                </div>
                                               </td>
                                               <td className="px-2 py-1.5 text-center font-mono ltr-num">
                                                 ${lg.fee_dollars.toFixed(2)} /{' '}
                                                 <b>${lg.total_cost_usd.toFixed(2)}</b>
                                               </td>
-                                              <td className="px-2 py-1.5 text-center font-mono font-bold text-amber-800 ltr-num">
-                                                {lg.auto_tp_cents ? `${lg.auto_tp_cents}¢` : '—'}
+                                              <td className="px-2 py-1.5 text-center font-mono font-bold text-amber-900 ltr-num">
+                                                {lg.auto_tp_cents && legMeta.tpContracts > 0 ? (
+                                                  <span className="inline-block rounded bg-amber-50 border border-amber-200 px-1.5 py-0.5 text-[10px]">
+                                                    {legMeta.isFreeRoll ? 'Free-Roll: ' : 'TP: '}
+                                                    {legMeta.tpContracts}× @{lg.auto_tp_cents}¢
+                                                  </span>
+                                                ) : (
+                                                  <span className="text-[10px] text-slate-400">
+                                                    بدون فروش زیر ۹۰¢
+                                                  </span>
+                                                )}
+                                              </td>
+                                              <td className="px-2 py-1.5 text-center font-mono font-bold text-indigo-900 ltr-num">
+                                                {legMeta.runnerContracts > 0 ? (
+                                                  <span className="inline-block rounded bg-indigo-50 border border-indigo-200 px-1.5 py-0.5 text-[10px]">
+                                                    {legMeta.runnerContracts}× → $1.00
+                                                  </span>
+                                                ) : (
+                                                  <span className="text-slate-400">0×</span>
+                                                )}
                                               </td>
                                               <td className="px-2 py-1.5 text-center font-mono ltr-num">
                                                 {lg.exit_price_cents !== null

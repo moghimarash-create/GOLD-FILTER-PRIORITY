@@ -411,6 +411,7 @@ export const api = {
     time_in_force?: 'good_till_canceled' | 'immediate_or_cancel' | 'fill_or_kill';
     confirm_live?: boolean;
     auto_tp_cents?: number | null;
+    tp_sell_count?: number | null;
     target_date?: string;
     strike_type?: string | null;
     floor_strike?: number | null;
@@ -444,6 +445,7 @@ export const api = {
       price_cents: number;
       time_in_force?: string;
       auto_tp_cents?: number | null;
+      tp_sell_count?: number | null;
       strike_type?: string | null;
       floor_strike?: number | null;
       cap_strike?: number | null;

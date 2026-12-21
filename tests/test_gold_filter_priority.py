@@ -1148,7 +1148,7 @@ def test_kalshi_markets_board_twin_matching_and_safe_json(tmp_path: Path, monkey
         assert b"NaN" not in live_probe.content and b"Infinity" not in live_probe.content
         assert live_probe.json()["ok"] is True
 
-        # 2. Deterministic mocked open KXGOLDD event on 2026-12-16 (DOWN signal day, base_price ~ 3674)
+        # 2. Deterministic mocked open KXGOLDD event on 2026-12-16 (DOWN signal day, base_price = 3724.90)
         def _mock_public_get(
             cache_key: str,
             endpoint_path: str,
@@ -1160,32 +1160,32 @@ def test_kalshi_markets_board_twin_matching_and_safe_json(tmp_path: Path, monkey
                     return {
                         "markets": [
                             {
-                                "ticker": "KXGOLDD-26DEC1617-T3674.99",
+                                "ticker": "KXGOLDD-26DEC1617-T3729.99",
                                 "event_ticker": "KXGOLDD-26DEC1617",
                                 "status": "open",
                                 "strike_type": "greater",
-                                "floor_strike": 3674.99,
+                                "floor_strike": 3729.99,
                                 "close_time": "2026-12-16T22:00:00Z",
-                                "yes_bid_dollars": "0.5800",
-                                "yes_ask_dollars": "0.6000",
-                                "no_bid_dollars": "0.4000",
-                                "no_ask_dollars": "0.4200",
+                                "yes_bid_dollars": "0.5200",
+                                "yes_ask_dollars": "0.5500",
+                                "no_bid_dollars": "0.4300",
+                                "no_ask_dollars": "0.4600",
                                 "volume_fp": "840.00",
-                                "title": "Gold above 3674.99 at 5pm EST?",
+                                "title": "Gold above 3729.99 at 5pm EST?",
                             },
                             {
-                                "ticker": "KXGOLDD-26DEC1617-T3624.99",
+                                "ticker": "KXGOLDD-26DEC1617-T3709.99",
                                 "event_ticker": "KXGOLDD-26DEC1617",
                                 "status": "open",
                                 "strike_type": "greater",
-                                "floor_strike": 3624.99,
+                                "floor_strike": 3709.99,
                                 "close_time": "2026-12-16T22:00:00Z",
-                                "yes_bid_dollars": "0.8500",
-                                "yes_ask_dollars": "0.8800",
-                                "no_bid_dollars": "0.1200",
-                                "no_ask_dollars": "0.1500",
+                                "yes_bid_dollars": "0.7000",
+                                "yes_ask_dollars": "0.7300",
+                                "no_bid_dollars": "0.2500",
+                                "no_ask_dollars": "0.2800",
                                 "volume_fp": "310.00",
-                                "title": "Gold above 3624.99 at 5pm EST?",
+                                "title": "Gold above 3709.99 at 5pm EST?",
                             },
                             {
                                 "ticker": "KXGOLDD-26DEC1617-B3650",
@@ -1247,6 +1247,8 @@ def test_kalshi_markets_board_twin_matching_and_safe_json(tmp_path: Path, monkey
             assert abs((m["fair_yes_prob"] + m["fair_no_prob"]) - 1.0) < 1e-6
         assert body["barbell_recommendation"]["available"] is True
         assert body["barbell_recommendation"]["safe_anchor"] is not None
+        selected_tickers = [lg["ticker"] for lg in body["barbell_recommendation"]["legs"]]
+        assert "KXGOLDD-26DEC1617-B3650" not in selected_tickers
 
 
 def test_weekly_raw_sum_94col_aggregation_and_partial_week_open_price(client: TestClient) -> None:
@@ -2607,17 +2609,18 @@ def _install_mock_kalshi_board_for_target(
     predicted_dir: str,
 ) -> None:
     """
-    Install deterministic open Kalshi V2 markets around (P0, TP1, TP3) so both Safe Anchor
-    and cheap 5..35c Sniper legs have positive fee-adjusted Net Edge (> 0) for unit testing.
+    Install deterministic open Kalshi V2 markets around (P0, TP1, TP3) so Strategy 4's
+    Anchor [42..62c], Accelerator [26..41c], and Convex Runner [14..25c] buckets all have
+    positive fee-adjusted Net Edge >= 2.0c and EV/$ >= +15% for unit testing.
     """
     km = app.state.kalshi_manager
     close_iso = f"{target_date}T22:00:00Z"
 
     if predicted_dir == "UP":
         # YES wins when Projected_Close > floor_strike
-        anchor_k = round(min(p0, tp1_price) - 0.5, 2)
-        mid_k = round((tp1_price + tp3_price) / 2.0, 2)
-        sniper_k = round(tp3_price - 0.25, 2)
+        anchor_k = round(min(p0, tp1_price) - 5.0, 2)
+        mid_k = round(min(p0, tp1_price) - 0.5, 2)
+        sniper_k = round((tp1_price + tp3_price) / 2.0, 2)
         mkts = [
             {
                 "ticker": f"{event_ticker}-T{anchor_k:.2f}",
@@ -2626,10 +2629,10 @@ def _install_mock_kalshi_board_for_target(
                 "strike_type": "greater",
                 "floor_strike": anchor_k,
                 "close_time": close_iso,
-                "yes_bid_dollars": "0.3800",
+                "yes_bid_dollars": "0.3900",
                 "yes_ask_dollars": "0.4200",
                 "no_bid_dollars": "0.5800",
-                "no_ask_dollars": "0.6200",
+                "no_ask_dollars": "0.6100",
                 "volume_fp": "650.00",
                 "title": f"Gold above {anchor_k:.2f}?",
             },
@@ -2640,10 +2643,10 @@ def _install_mock_kalshi_board_for_target(
                 "strike_type": "greater",
                 "floor_strike": mid_k,
                 "close_time": close_iso,
-                "yes_bid_dollars": "0.2400",
+                "yes_bid_dollars": "0.2500",
                 "yes_ask_dollars": "0.2800",
                 "no_bid_dollars": "0.7200",
-                "no_ask_dollars": "0.7600",
+                "no_ask_dollars": "0.7500",
                 "volume_fp": "420.00",
                 "title": f"Gold above {mid_k:.2f}?",
             },
@@ -2654,19 +2657,19 @@ def _install_mock_kalshi_board_for_target(
                 "strike_type": "greater",
                 "floor_strike": sniper_k,
                 "close_time": close_iso,
-                "yes_bid_dollars": "0.0800",
-                "yes_ask_dollars": "0.1000",
-                "no_bid_dollars": "0.9000",
-                "no_ask_dollars": "0.9200",
+                "yes_bid_dollars": "0.1400",
+                "yes_ask_dollars": "0.1600",
+                "no_bid_dollars": "0.8400",
+                "no_ask_dollars": "0.8600",
                 "volume_fp": "310.00",
                 "title": f"Gold above {sniper_k:.2f}?",
             },
         ]
     else:
         # DOWN -> recommended_side == "NO" (NO wins when Projected_Close <= floor_strike)
-        anchor_k = round(max(p0, tp1_price) + 0.5, 2)
-        mid_k = round((tp1_price + tp3_price) / 2.0, 2)
-        sniper_k = round(tp3_price + 0.25, 2)
+        anchor_k = round(max(p0, tp1_price) + 5.0, 2)
+        mid_k = round(max(p0, tp1_price) + 0.5, 2)
+        sniper_k = round((tp1_price + tp3_price) / 2.0, 2)
         mkts = [
             {
                 "ticker": f"{event_ticker}-T{anchor_k:.2f}",
@@ -2676,8 +2679,8 @@ def _install_mock_kalshi_board_for_target(
                 "floor_strike": anchor_k,
                 "close_time": close_iso,
                 "yes_bid_dollars": "0.5800",
-                "yes_ask_dollars": "0.6200",
-                "no_bid_dollars": "0.3800",
+                "yes_ask_dollars": "0.6100",
+                "no_bid_dollars": "0.3900",
                 "no_ask_dollars": "0.4200",
                 "volume_fp": "650.00",
                 "title": f"Gold above {anchor_k:.2f}?",
@@ -2690,8 +2693,8 @@ def _install_mock_kalshi_board_for_target(
                 "floor_strike": mid_k,
                 "close_time": close_iso,
                 "yes_bid_dollars": "0.7200",
-                "yes_ask_dollars": "0.7600",
-                "no_bid_dollars": "0.2400",
+                "yes_ask_dollars": "0.7500",
+                "no_bid_dollars": "0.2500",
                 "no_ask_dollars": "0.2800",
                 "volume_fp": "420.00",
                 "title": f"Gold above {mid_k:.2f}?",
@@ -2703,10 +2706,10 @@ def _install_mock_kalshi_board_for_target(
                 "strike_type": "greater",
                 "floor_strike": sniper_k,
                 "close_time": close_iso,
-                "yes_bid_dollars": "0.9000",
-                "yes_ask_dollars": "0.9200",
-                "no_bid_dollars": "0.0800",
-                "no_ask_dollars": "0.1000",
+                "yes_bid_dollars": "0.8400",
+                "yes_ask_dollars": "0.8600",
+                "no_bid_dollars": "0.1400",
+                "no_ask_dollars": "0.1600",
                 "volume_fp": "310.00",
                 "title": f"Gold above {sniper_k:.2f}?",
             },
@@ -2780,7 +2783,7 @@ def test_consensus_sizing_full_3of3_and_5of5_multiplier_1_00_and_70_30_barbell(
 ) -> None:
     """
     Test 1: On unanimous 3/3 and 5/5 dates, multiplier is 1.00, adjusted_quarter_kelly_pct == raw_quarter_kelly_pct,
-    and Barbell split is 70/30.
+    and Strategy 4 adaptive hybrid split is 50/30/20.
     """
     app = create_app(data_dir=tmp_path / "cs_full")
     with TestClient(app) as c:
@@ -2822,9 +2825,9 @@ def test_consensus_sizing_full_3of3_and_5of5_multiplier_1_00_and_70_30_barbell(
             assert jm["consensus_sizing"]["effective_multiplier"] == 1.00
             bb = jm["barbell_recommendation"]
             assert bb["available"] is True
-            assert bb["split_label"] == "70/30"
-            assert bb["anchor_weight_pct"] == 70
-            assert bb["sniper_weight_pct"] == 30
+            assert bb["split_label"] == "50/30/20"
+            assert bb["anchor_weight_pct"] == 50
+            assert bb["sniper_weight_pct"] == 50
             assert bb["recommended_budget_usd"] == pytest.approx(bb["raw_budget_usd"], abs=1e-6)
 
             pos_rows = [m for m in jm["markets"] if m["signal_metrics"]["is_positive_net_edge"]]
@@ -2840,8 +2843,8 @@ def test_consensus_sizing_cautious_2of3_and_3of5_halves_kelly_and_budget_85_15_i
 ) -> None:
     """
     Test 2: On 2/3 (daily) and 3/5 (weekly) split-majority dates, multiplier is 0.50,
-    adjusted_quarter_kelly_pct is exact half of raw_quarter_kelly_pct, Barbell budget is halved,
-    and Barbell split is 85/15, while fair_value_cents and net_edge_cents stay 100% unchanged.
+    adjusted_quarter_kelly_pct is exact half of raw_quarter_kelly_pct, Strategy 4 budget is halved,
+    and Strategy 4 split is 75/25 (2 focused legs), while fair_value_cents and net_edge_cents stay 100% unchanged.
     """
     app = create_app(data_dir=tmp_path / "cs_cautious")
     with TestClient(app) as c:
@@ -2898,9 +2901,10 @@ def test_consensus_sizing_cautious_2of3_and_3of5_halves_kelly_and_budget_85_15_i
             bb_on = jm_on["barbell_recommendation"]
             bb_off = jm_off["barbell_recommendation"]
             assert bb_on["available"] is True
-            assert bb_on["split_label"] == "85/15"
-            assert bb_on["anchor_weight_pct"] == 85
-            assert bb_on["sniper_weight_pct"] == 15
+            assert bb_on["split_label"] == "75/25"
+            assert bb_on["anchor_weight_pct"] == 75
+            assert bb_on["sniper_weight_pct"] == 25
+            assert len(bb_on["legs"]) <= 2
             assert bb_on["raw_budget_usd"] > 0
             assert bb_on["recommended_budget_usd"] == pytest.approx(
                 round(bb_on["raw_budget_usd"] * 0.50, 2), abs=1e-6
@@ -2929,7 +2933,7 @@ def test_consensus_sizing_strong_4of5_multiplier_0_80_and_80_20_barbell(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """
-    Test 3: On a 4/5 date of a 5-member ensemble, multiplier is 0.80 and Barbell split is 80/20.
+    Test 3: On a 4/5 date of a 5-member ensemble, multiplier is 0.80 and Strategy 4 split is 50/30/20.
     """
     app = create_app(data_dir=tmp_path / "cs_strong")
     with TestClient(app) as c:
@@ -2967,9 +2971,9 @@ def test_consensus_sizing_strong_4of5_multiplier_0_80_and_80_20_barbell(
         assert jm["consensus_sizing"]["effective_multiplier"] == 0.80
         bb = jm["barbell_recommendation"]
         assert bb["available"] is True
-        assert bb["split_label"] == "80/20"
-        assert bb["anchor_weight_pct"] == 80
-        assert bb["sniper_weight_pct"] == 20
+        assert bb["split_label"] == "50/30/20"
+        assert bb["anchor_weight_pct"] == 50
+        assert bb["sniper_weight_pct"] == 50
         assert bb["recommended_budget_usd"] == pytest.approx(
             round(bb["raw_budget_usd"] * 0.80, 2), abs=1e-6
         )
@@ -3090,7 +3094,7 @@ def test_consensus_sizing_disabled_flag_reverts_to_1_00_and_70_30_safe_json(
 ) -> None:
     """
     Test 5: Sending consensus_sizing_enabled=false reverts effective_multiplier to 1.00
-    and Barbell split to 70/30 across both Live Markets and Simulator endpoints with zero NaN/Inf.
+    and Strategy 4 split to 50/30/20 on Live Markets (and 70/30 on Simulator) with zero NaN/Inf.
     """
     app = create_app(data_dir=tmp_path / "cs_disabled")
     with TestClient(app) as c:
@@ -3177,9 +3181,9 @@ def test_consensus_sizing_disabled_flag_reverts_to_1_00_and_70_30_safe_json(
         jm_off = r_mkt_off.json()
         assert jm_off["consensus_sizing_enabled"] is False
         assert jm_off["consensus_sizing"]["effective_multiplier"] == 1.00
-        assert jm_off["barbell_recommendation"]["split_label"] == "70/30"
-        assert jm_off["barbell_recommendation"]["anchor_weight_pct"] == 70
-        assert jm_off["barbell_recommendation"]["sniper_weight_pct"] == 30
+        assert jm_off["barbell_recommendation"]["split_label"] == "50/30/20"
+        assert jm_off["barbell_recommendation"]["anchor_weight_pct"] == 50
+        assert jm_off["barbell_recommendation"]["sniper_weight_pct"] == 50
         assert jm_off["barbell_recommendation"]["sniper_leg"] is not None
         for m in jm_off["markets"]:
             sm = m["signal_metrics"]
@@ -4731,5 +4735,1045 @@ def test_autopilot_overnight_t_minus_1_entry_window_and_existing_volume_preserva
         assert rep_f["is_locked_final"] is True
 
 
+# ==============================================================================
+# Strategy 4: Adaptive Hybrid Consensus (14c..62c) + Maker-First + Free-Roll Exit
+# ==============================================================================
 
 
+def _make_s4_market_row(
+    *,
+    ticker: str,
+    event_ticker: str = "KXGOLDD-26DEC2117",
+    strike_type: str = "greater",
+    floor_strike: float | None = 4300.0,
+    cap_strike: float | None = None,
+    yes_bid_cents: float | None = None,
+    yes_ask_cents: float | None = None,
+    no_bid_cents: float | None = None,
+    no_ask_cents: float | None = None,
+    q_yes: float = 0.80,
+    total_twins: int = 100,
+) -> dict[str, Any]:
+    """Build a normalized Kalshi market row matching `KalshiTradingManager` board schema."""
+    from backend.kalshi_client import compute_fee_adjusted_edge_and_kelly
+
+    yes_wins = int(round(q_yes * total_twins))
+    no_wins = max(0, total_twins - yes_wins)
+    q_no = round(1.0 - q_yes, 6)
+    ym = compute_fee_adjusted_edge_and_kelly(q_yes, yes_ask_cents, contracts=1, is_maker=False)
+    nm = compute_fee_adjusted_edge_and_kelly(q_no, no_ask_cents, contracts=1, is_maker=False)
+    ym["raw_quarter_kelly_pct"] = ym["quarter_kelly_pct"]
+    nm["raw_quarter_kelly_pct"] = nm["quarter_kelly_pct"]
+    return {
+        "ticker": ticker,
+        "event_ticker": event_ticker,
+        "series_ticker": "KXGOLDD",
+        "status": "open",
+        "is_tradable": True,
+        "strike_type": strike_type,
+        "floor_strike": floor_strike,
+        "cap_strike": cap_strike,
+        "strike_display": f"> ${floor_strike:,.2f}" if floor_strike is not None else ticker,
+        "yes_bid_cents": yes_bid_cents,
+        "yes_ask_cents": yes_ask_cents,
+        "no_bid_cents": no_bid_cents,
+        "no_ask_cents": no_ask_cents,
+        "fair_yes_prob": q_yes,
+        "fair_no_prob": q_no,
+        "fair_yes_cents": round(q_yes * 100.0, 2),
+        "fair_no_cents": round(q_no * 100.0, 2),
+        "yes_win_count": yes_wins,
+        "no_win_count": no_wins,
+        "total_twins": total_twins,
+        "yes_metrics": ym,
+        "no_metrics": nm,
+    }
+
+
+def test_strategy4_hard_ask_clamp_14_to_62_rejects_94c_83c_13c_brackets_wide_spread_and_low_ev() -> None:
+    """
+    Strategy 4 Lock 1:
+    - Hard rejection of 94c and 83c strikes even when `q_model = 0.99` (99/100 wins).
+    - Hard rejection of 1c..13c lotteries, `B`-bracket (`between`) markets, spread > 12c, and `ev_per_dollar < 0.15`.
+    - Exact quant fee/EV/$ formulas (`ceil(7*C*p*(1-p))/100` Taker, `1.75` Maker) and ranking inside bucket by `ev_per_dollar`.
+    """
+    import math as _math
+    from backend.kalshi_client import (
+        KalshiTradingManager,
+        compute_fee_adjusted_edge_and_kelly,
+        compute_kalshi_maker_fee_dollars,
+        compute_kalshi_taker_fee_dollars,
+    )
+
+    # 1) Verbatim quant formula verification
+    c_cnt = 7
+    p = 0.51
+    expected_taker_fee = _math.ceil(7.0 * c_cnt * p * (1.0 - p)) / 100.0
+    expected_maker_fee = _math.ceil(1.75 * c_cnt * p * (1.0 - p)) / 100.0
+    assert compute_kalshi_taker_fee_dollars(c_cnt, p) == pytest.approx(expected_taker_fee, abs=1e-9)
+    assert compute_kalshi_maker_fee_dollars(c_cnt, p) == pytest.approx(expected_maker_fee, abs=1e-9)
+
+    q_mod = 0.75
+    ev_metrics = compute_fee_adjusted_edge_and_kelly(q_mod, 51, contracts=c_cnt, is_maker=False)
+    expected_c_eff = p + (expected_taker_fee / c_cnt)
+    assert ev_metrics["effective_cost"] == pytest.approx(round(expected_c_eff, 4), abs=1e-6)
+    assert ev_metrics["net_edge_cents"] == pytest.approx(round(100.0 * (q_mod - expected_c_eff), 2), abs=1e-4)
+    assert ev_metrics["ev_per_dollar"] == pytest.approx((q_mod - expected_c_eff) / expected_c_eff, abs=1e-4)
+    assert ev_metrics["full_kelly"] == pytest.approx((q_mod - expected_c_eff) / (1.0 - expected_c_eff), abs=1e-4)
+
+    # 2) Board with ONLY forbidden / disqualified candidates -> MUST return available=False (0 legs selected!)
+    forbidden_board = [
+        # 94c and 83c Deep-ITM with q_model = 0.99 MUST BE REJECTED!
+        _make_s4_market_row(
+            ticker="KXGOLDD-26DEC2117-T4280.00",
+            floor_strike=4280.0,
+            yes_bid_cents=92,
+            yes_ask_cents=94,
+            q_yes=0.99,
+        ),
+        _make_s4_market_row(
+            ticker="KXGOLDD-26DEC2117-T4290.00",
+            floor_strike=4290.0,
+            yes_bid_cents=81,
+            yes_ask_cents=83,
+            q_yes=0.99,
+        ),
+        # 13c OTM lottery (< 14c) MUST BE REJECTED even with q_model = 0.60!
+        _make_s4_market_row(
+            ticker="KXGOLDD-26DEC2117-T4360.00",
+            floor_strike=4360.0,
+            yes_bid_cents=11,
+            yes_ask_cents=13,
+            q_yes=0.60,
+        ),
+        # B-bracket (`between`) inside 14..62c MUST BE REJECTED!
+        _make_s4_market_row(
+            ticker="KXGOLDD-26DEC2117-B4325",
+            strike_type="between",
+            floor_strike=4320.0,
+            cap_strike=4329.99,
+            yes_bid_cents=32,
+            yes_ask_cents=35,
+            q_yes=0.90,
+        ),
+        # Spread 15c (> 12c max_spread_cents) MUST BE REJECTED!
+        _make_s4_market_row(
+            ticker="KXGOLDD-26DEC2117-T4315.00",
+            floor_strike=4315.0,
+            yes_bid_cents=30,
+            yes_ask_cents=45,
+            q_yes=0.90,
+        ),
+        # Net edge >= 2.0c (q=0.55 vs c_eff~0.517 -> +3.3c) BUT EV/$ = +6.4% < +15% MUST BE REJECTED!
+        _make_s4_market_row(
+            ticker="KXGOLDD-26DEC2117-T4310.00",
+            floor_strike=4310.0,
+            yes_bid_cents=48,
+            yes_ask_cents=50,
+            q_yes=0.55,
+        ),
+    ]
+
+    res_rejected = KalshiTradingManager._select_barbell_pair(
+        markets=forbidden_board,
+        predicted_dir="UP",
+        tp1_price=4320.0,
+        tp3_price=4345.0,
+        bankroll_usd=1000.0,
+        max_order_usd=50.0,
+        remaining_daily_exposure_usd=200.0,
+        consensus_sizing={"tier": "FULL", "effective_multiplier": 1.0},
+    )
+    assert res_rejected["available"] is False
+    assert res_rejected["legs"] == []
+
+    # 3) Within Anchor bucket [42..62c], rank strictly by highest `ev_per_dollar` (not raw net_edge_cents)
+    ranking_board = forbidden_board + [
+        # Strike A: 60c ask, q=0.76 -> c_eff~0.62, net_edge=+14.0c, EV/$ = 0.14/0.62 = +22.58%
+        _make_s4_market_row(
+            ticker="KXGOLDD-26DEC2117-T4302.00",
+            floor_strike=4302.0,
+            yes_bid_cents=58,
+            yes_ask_cents=60,
+            q_yes=0.76,
+        ),
+        # Strike B: 43c ask, q=0.58 -> c_eff~0.45, net_edge=+13.0c (smaller ¢ edge), EV/$ = 0.13/0.45 = +28.89% (HIGHER EV/$!)
+        _make_s4_market_row(
+            ticker="KXGOLDD-26DEC2117-T4308.00",
+            floor_strike=4308.0,
+            yes_bid_cents=41,
+            yes_ask_cents=43,
+            q_yes=0.58,
+        ),
+    ]
+    res_ranked = KalshiTradingManager._select_barbell_pair(
+        markets=ranking_board,
+        predicted_dir="UP",
+        tp1_price=4320.0,
+        tp3_price=4345.0,
+        bankroll_usd=1000.0,
+        max_order_usd=50.0,
+        remaining_daily_exposure_usd=200.0,
+        consensus_sizing={"tier": "FULL", "effective_multiplier": 1.0},
+    )
+    assert res_ranked["available"] is True
+    assert len(res_ranked["legs"]) == 1
+    assert res_ranked["legs"][0]["ticker"] == "KXGOLDD-26DEC2117-T4308.00"
+    assert res_ranked["legs"][0]["price_cents"] == 43
+
+
+def test_strategy4_gold_10_dollar_step_empty_middle_bucket_waterfall_and_residual_sweep(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """
+    Strategy 4 Lock 2 (Real Gold $10-step scenario: 83c, 51c, 17c):
+    - `83c` is rejected (`> 62c`).
+    - Middle Accelerator bucket `[26c, 41c]` is empty because Gold $10 strikes jump directly from `51c` to `17c`.
+    - Empty-Bucket Waterfall normalized weights redistribute 100% of budget across `51c` (50/(50+20)=71.43%) and `17c` (20/(50+20)=28.57%).
+    - Any sub-contract residual budget sweeps into Leg 1 (`51c` Anchor) while total cost + fees NEVER exceeds `effective_budget_usd` or `max_order_usd` by even $0.01.
+    - When 0 strikes qualify on an AutoPilot 60s tick inside the entry window, 0 orders are placed and unlocked `WAITING_FOR_EDGE` is returned.
+    """
+    import datetime as _dt
+    from zoneinfo import ZoneInfo as _ZI
+    from backend.kalshi_client import KalshiTradingManager
+
+    gold_10_step_board = [
+        _make_s4_market_row(
+            ticker="KXGOLDD-26DEC2117-T4330.00",
+            floor_strike=4330.0,
+            yes_bid_cents=80,
+            yes_ask_cents=83,
+            q_yes=0.98,
+        ),
+        _make_s4_market_row(
+            ticker="KXGOLDD-26DEC2117-T4340.00",
+            floor_strike=4340.0,
+            yes_bid_cents=48,
+            yes_ask_cents=51,
+            q_yes=0.78,
+        ),
+        _make_s4_market_row(
+            ticker="KXGOLDD-26DEC2117-T4350.00",
+            floor_strike=4350.0,
+            yes_bid_cents=15,
+            yes_ask_cents=17,
+            q_yes=0.38,
+        ),
+    ]
+
+    plan = KalshiTradingManager._select_barbell_pair(
+        markets=gold_10_step_board,
+        predicted_dir="UP",
+        tp1_price=4345.0,
+        tp3_price=4358.0,
+        bankroll_usd=1000.0,
+        max_order_usd=50.0,
+        remaining_daily_exposure_usd=200.0,
+        consensus_sizing={"tier": "FULL", "effective_multiplier": 1.0},
+    )
+    assert plan["available"] is True
+    legs = plan["legs"]
+    assert len(legs) == 2
+    assert [l["ticker"] for l in legs] == [
+        "KXGOLDD-26DEC2117-T4340.00",
+        "KXGOLDD-26DEC2117-T4350.00",
+    ]
+    assert len({l["ticker"] for l in legs}) == len(legs)
+    assert legs[0]["role"] == "safe_anchor"
+    assert legs[1]["role"] == "convex_runner"
+    assert legs[0]["normalized_weight"] == pytest.approx(50.0 / 70.0, abs=1e-5)
+    assert legs[1]["normalized_weight"] == pytest.approx(20.0 / 70.0, abs=1e-5)
+    assert sum(l["normalized_weight"] for l in legs) == pytest.approx(1.0, abs=1e-6)
+
+    # Verify 100% waterfall budget utilization + residual sweep to Leg 1 without exceeding $50.00 by even $0.01
+    assert plan["total_cost_usd"] <= 50.00
+    # Remaining unspent cash must be strictly less than the cost of 1 extra Leg-1 (51c + fee = $0.53) contract!
+    assert (50.00 - plan["total_cost_usd"]) < 0.54
+
+    # Verify AutoPilot 60s tick returns unlocked WAITING_FOR_EDGE (0 orders) when all strikes on board are > 62c (e.g. 96..98c)
+    app = create_app(data_dir=tmp_path / "s4_no_qualifying_tick")
+    with TestClient(app) as c:
+        target_dt = "2026-12-21"
+        ar = c.post(
+            "/api/auto/run",
+            json={"timeframe": "daily", "target_date": target_dt, "chain_id": "ens_ref3_aligned"},
+        ).json()
+        _install_mutable_autopilot_kalshi_board(
+            monkeypatch,
+            app,
+            series_ticker="KXGOLDD",
+            event_ticker="KXGOLDD-26DEC2117",
+            settlement_date=target_dt,
+            p0=ar["kalshi_targets"]["base_price"],
+            tp1_price=ar["kalshi_targets"]["tp1"]["price"],
+            tp3_price=ar["kalshi_targets"]["tp3"]["price"],
+            predicted_dir=ar["predicted_dir"],
+            tight_no_edge=True,  # All side Asks are 96c..98c (> 62c) -> active quotes exist, 0 qualify in [14..62c]!
+        )
+        c.post(
+            "/api/autopilot/config",
+            json={
+                "enabled": True,
+                "execution_mode": "DRY_RUN",
+                "daily_enabled": True,
+                "min_consensus_level": "ANY",
+                "auto_sync_sheets": False,
+            },
+        )
+        ny = _ZI("America/New_York")
+        mon_1000_utc = _dt.datetime(2026, 12, 21, 10, 0, tzinfo=ny).astimezone(_dt.timezone.utc)
+        cyc = app.state.autopilot.run_once_sync(
+            ignore_time_window=False,
+            now_utc=mon_1000_utc,
+            trigger_source="SCHEDULER",
+        )
+        assert cyc["timeframes"]["daily"]["action"] == "WAITING_FOR_EDGE"
+        reps = c.get("/api/reports/daily").json()["reports"]
+        assert len(reps) == 1
+        assert reps[0]["status"] == "WAITING_FOR_EDGE"
+        assert reps[0]["is_locked_final"] is False
+        assert reps[0]["legs"] == []
+
+
+def test_strategy4_3of3_strong_50_30_20_full_budget_vs_2of3_cautious_75_25_half_budget() -> None:
+    """
+    Strategy 4 Lock 2 (Consensus Adaptive Hybrid Tier Comparison):
+    - `3/3 (FULL / STRONG)`: active budget `1.0x` ($50.00), 3 convex legs (`50/30/20`) in `[42..62c]`, `[26..41c]`, `[14..25c]`.
+    - `2/3 (CAUTIOUS)`: active budget `0.50x` ($25.00), 2 focused legs (`75/25`) in `[42..62c]` and `[18..41c]`.
+    """
+    from backend.kalshi_client import KalshiTradingManager
+
+    rich_board = [
+        _make_s4_market_row(
+            ticker="KXGOLDD-26DEC2117-T4330.00",
+            floor_strike=4330.0,
+            yes_bid_cents=49,
+            yes_ask_cents=52,
+            q_yes=0.80,
+        ),
+        _make_s4_market_row(
+            ticker="KXGOLDD-26DEC2117-T4340.00",
+            floor_strike=4340.0,
+            yes_bid_cents=31,
+            yes_ask_cents=34,
+            q_yes=0.62,
+        ),
+        _make_s4_market_row(
+            ticker="KXGOLDD-26DEC2117-T4350.00",
+            floor_strike=4350.0,
+            yes_bid_cents=17,
+            yes_ask_cents=20,
+            q_yes=0.42,
+        ),
+    ]
+
+    plan_3of3 = KalshiTradingManager._select_barbell_pair(
+        markets=rich_board,
+        predicted_dir="UP",
+        tp1_price=4338.0,
+        tp3_price=4355.0,
+        bankroll_usd=1000.0,
+        max_order_usd=50.0,
+        remaining_daily_exposure_usd=200.0,
+        consensus_sizing={"tier": "FULL", "effective_multiplier": 1.0},
+    )
+    assert plan_3of3["available"] is True
+    assert plan_3of3["split_label"] == "50/30/20"
+    assert plan_3of3["recommended_budget_usd"] == pytest.approx(50.00, abs=1e-6)
+    assert len(plan_3of3["legs"]) == 3
+    assert [l["role"] for l in plan_3of3["legs"]] == ["safe_anchor", "accelerator", "convex_runner"]
+    assert [l["base_weight_pct"] for l in plan_3of3["legs"]] == [50, 30, 20]
+    assert len({l["ticker"] for l in plan_3of3["legs"]}) == 3
+    assert plan_3of3["total_cost_usd"] <= 50.00
+
+    plan_2of3 = KalshiTradingManager._select_barbell_pair(
+        markets=rich_board,
+        predicted_dir="UP",
+        tp1_price=4338.0,
+        tp3_price=4355.0,
+        bankroll_usd=1000.0,
+        max_order_usd=50.0,
+        remaining_daily_exposure_usd=200.0,
+        consensus_sizing={"tier": "CAUTIOUS", "effective_multiplier": 0.50},
+    )
+    assert plan_2of3["available"] is True
+    assert plan_2of3["split_label"] == "75/25"
+    assert plan_2of3["recommended_budget_usd"] == pytest.approx(25.00, abs=1e-6)
+    assert len(plan_2of3["legs"]) == 2
+    assert [l["role"] for l in plan_2of3["legs"]] == ["safe_anchor", "accelerator"]
+    assert [l["base_weight_pct"] for l in plan_2of3["legs"]] == [75, 25]
+    assert 18 <= plan_2of3["legs"][1]["price_cents"] <= 41
+    assert plan_2of3["total_cost_usd"] <= 25.00
+    assert plan_2of3["total_cost_usd"] < plan_3of3["total_cost_usd"]
+
+
+def test_strategy4_freeroll_tp1_clamp_90_runner_convex_exits_maker_first_and_fill_gated_live_anti_oversell(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """
+    Strategy 4 Locks 3 & 4:
+    1) `tp1_cents` clamped `<= 90` for `55c` entry even when `fair_cents = 99` (never `> 90` / `> 99` HTTP 400),
+       exact `freeroll_sell_count = min(filled_leg1, ceil(total_filled_basket_cost_usd / net_proceeds_per_contract)) <= filled_leg1`,
+       Leg 2 protective ceiling `88c..90c`, and Leg 3 (`< 26c`) `HOLD_TO_SETTLEMENT` (no sell `< 90c`).
+    2) LIVE `Maker-First`: `ask - bid >= 2` -> Limit Buy at `ask - 1` -> wait -> partial fill -> cancel -> re-read
+       `confirmed_maker_filled` -> supplementary buy ONLY for `remaining = target_count - confirmed_maker_filled`.
+    3) `Fill-Gated Sell`: deducts `existing_resting_sell_count`, sets `reduce_only=True`, and submits 0 sell orders if `filled == 0`.
+    4) Partial Leg 1 Free-Roll reconciliation (`OPEN` -> `FREEROLL_RUNNER` intraday -> `SETTLED_WIN` at 17:00 ET).
+    """
+    import math as _math
+    from cryptography.hazmat.primitives import serialization
+    from cryptography.hazmat.primitives.asymmetric import ed25519
+    from backend.kalshi_client import (
+        compute_maker_fee_per_contract,
+        compute_strategy4_exit_plan,
+    )
+
+    # 1) Exact Free-Roll Exit Math & tp1 <= 90 Clamp Verification
+    sample_legs = [
+        {
+            "role": "safe_anchor",
+            "ticker": "KXGOLDD-26DEC2117-T4330.00",
+            "side": "YES",
+            "contracts": 60,
+            "filled_contracts": 60,
+            "price_cents": 55,
+            "fair_cents": 99.0,  # Extreme fair prob -> MUST still clamp tp1_cents <= 90!
+            "total_cost_usd": 34.16,
+        },
+        {
+            "role": "accelerator",
+            "ticker": "KXGOLDD-26DEC2117-T4340.00",
+            "side": "YES",
+            "contracts": 10,
+            "filled_contracts": 10,
+            "price_cents": 32,
+            "fair_cents": 70.0,
+            "total_cost_usd": 3.36,
+        },
+        {
+            "role": "convex_runner",
+            "ticker": "KXGOLDD-26DEC2117-T4350.00",
+            "side": "YES",
+            "contracts": 10,
+            "filled_contracts": 10,
+            "price_cents": 18,
+            "fair_cents": 45.0,
+            "total_cost_usd": 1.91,
+        },
+    ]
+    exit_plan = compute_strategy4_exit_plan(sample_legs, runner_tp_cents=None)
+    p1, p2, p3 = exit_plan["legs_exit_plan"]
+
+    assert p1["auto_tp_cents"] == 90
+    assert 76 <= p1["auto_tp_cents"] <= 90
+    assert p1["auto_tp_cents"] > 55 + 8
+    expected_net_proc = 0.90 - compute_maker_fee_per_contract(90)
+    expected_fr_cnt = min(60, _math.ceil(39.43 / expected_net_proc))
+    assert expected_fr_cnt == 45
+    assert p1["freeroll_sell_count"] == 45
+    assert p1["tp_sell_contracts"] == 45
+    assert p1["runner_contracts"] == 15
+
+    # Leg 2 Accelerator: max(88, 32 + 35) = 88c
+    assert p2["auto_tp_cents"] == 88
+    assert p2["tp_sell_contracts"] == 10
+    assert p2["runner_contracts"] == 0
+
+    # Leg 3 Convex Runner (< 26c): NO early sell below 90c!
+    assert p3["auto_tp_cents"] is None
+    assert p3["tp_sell_contracts"] == 0
+    assert p3["runner_contracts"] == 10
+    assert p3["exit_strategy"] == "HOLD_TO_SETTLEMENT"
+
+    # Optional runner_tp_cents=92 ceiling
+    exit_plan_92 = compute_strategy4_exit_plan(sample_legs, runner_tp_cents=92)
+    assert exit_plan_92["legs_exit_plan"][2]["auto_tp_cents"] == 92
+    assert exit_plan_92["legs_exit_plan"][2]["tp_sell_contracts"] == 10
+
+    # 2) LIVE Maker-First + Anti-Twin-Duplicate + Fill-Gated Anti-Oversell Execution
+    app = create_app(data_dir=tmp_path / "s4_live_maker_first")
+    km = app.state.kalshi_manager
+    priv = ed25519.Ed25519PrivateKey.generate()
+    pem_str = priv.private_bytes(
+        encoding=serialization.Encoding.PEM,
+        format=serialization.PrivateFormat.PKCS8,
+        encryption_algorithm=serialization.NoEncryption(),
+    ).decode("utf-8")
+
+    with TestClient(app) as c:
+        c.post(
+            "/api/kalshi/config",
+            json={
+                "api_key_id": "live-s4-maker-key-1234",
+                "private_key_pem": pem_str,
+                "env": "demo",
+                "dry_run": False,
+                "max_order_usd": 50.0,
+                "max_daily_exposure_usd": 200.0,
+                "test_connection": False,
+            },
+        )
+
+        recorded_orders: list[dict[str, Any]] = []
+        cancelled_order_ids: list[str] = []
+
+        def _mock_live_kalshi(
+            method: str,
+            endpoint_path: str,
+            params: Any = None,
+            json_body: Any = None,
+            authenticated: bool = False,
+        ) -> dict[str, Any]:
+            # Live quote check for supplementary Taker buy -> current_ask stays at 50c (<= 62c)
+            if method == "GET" and endpoint_path.startswith("/markets/"):
+                return {
+                    "market": {
+                        "ticker": "KXGOLDD-26DEC2117-T4330.00",
+                        "status": "open",
+                        "strike_type": "greater",
+                        "floor_strike": 4330.0,
+                        "yes_bid_dollars": "0.4700",
+                        "yes_ask_dollars": "0.5000",
+                    }
+                }
+            # Existing resting sell check -> simulate 1 pre-existing resting sell on Leg 1 to test anti-oversell!
+            # Note: Kalshi V2 YES-basis sell YES uses side="ask" or action="sell" + side="yes"
+            if method == "GET" and endpoint_path in ("/portfolio/orders", "/portfolio/events/orders"):
+                return {
+                    "orders": [
+                        {
+                            "order_id": "pre-existing-sell-1",
+                            "ticker": "KXGOLDD-26DEC2117-T4330.00",
+                            "action": "sell",
+                            "side": "yes",
+                            "status": "resting",
+                            "remaining_count_fp": "1.00",
+                        }
+                    ]
+                }
+            # Kalshi V2 `/portfolio/events/orders` YES-basis submission:
+            # Buy YES -> side="bid", count="5", price="0.4900"; Sell YES -> side="ask", reduce_only=True
+            if method == "POST" and endpoint_path == "/portfolio/events/orders":
+                recorded_orders.append(dict(json_body))
+                cid = str(json_body.get("client_order_id") or "")
+                cnt_int = int(round(float(json_body.get("count") or json_body.get("count_fp") or 0)))
+                if cid.startswith("gfp-mkr"):
+                    # Maker order placed at ask - 1 = 49c for 5 contracts; initially 2 filled, 3 resting
+                    return {
+                        "order": {
+                            "order_id": "mkr-order-1",
+                            "client_order_id": cid,
+                            "status": "resting",
+                            "fill_count_fp": "2.00",
+                            "remaining_count_fp": "3.00",
+                        }
+                    }
+                if cid.startswith("gfp-tkr"):
+                    # Supplementary Taker order for remaining contracts fills immediately
+                    return {
+                        "order": {
+                            "order_id": "tkr-order-1",
+                            "client_order_id": cid,
+                            "status": "executed",
+                            "fill_count_fp": f"{cnt_int}.00",
+                            "remaining_count_fp": "0.00",
+                        }
+                    }
+                if json_body.get("side") == "ask" or json_body.get("reduce_only") is True:
+                    return {
+                        "order": {
+                            "order_id": "tp-sell-order-1",
+                            "client_order_id": cid,
+                            "status": "resting",
+                            "fill_count_fp": "0.00",
+                            "remaining_count_fp": f"{cnt_int}.00",
+                        }
+                    }
+            # Status poll after 5s wait: still 2 filled, 3 resting -> triggers Cancel!
+            if method == "GET" and endpoint_path in (
+                "/portfolio/events/orders/mkr-order-1",
+                "/portfolio/orders/mkr-order-1",
+            ):
+                if "mkr-order-1" not in cancelled_order_ids:
+                    return {
+                        "order": {
+                            "order_id": "mkr-order-1",
+                            "status": "resting",
+                            "fill_count_fp": "2.00",
+                            "remaining_count_fp": "3.00",
+                        }
+                    }
+                # Post-cancel authoritative status read: 1 more contract filled right before cancel -> 3 filled!
+                return {
+                    "order": {
+                        "order_id": "mkr-order-1",
+                        "status": "canceled",
+                        "fill_count_fp": "3.00",
+                        "remaining_count_fp": "0.00",
+                    }
+                }
+            if method == "DELETE" and "mkr-order-1" in endpoint_path:
+                cancelled_order_ids.append("mkr-order-1")
+                return {
+                    "order": {
+                        "order_id": "mkr-order-1",
+                        "status": "canceled",
+                        "fill_count_fp": "3.00",
+                        "remaining_count_fp": "0.00",
+                    }
+                }
+            return {}
+
+        monkeypatch.setattr(km, "_request_kalshi", _mock_live_kalshi)
+        waited_durations: list[float] = []
+
+        live_exec = km.execute_strategy4_basket(
+            mode="live",
+            confirm_live=True,
+            maker_first_enabled=True,
+            auto_tp_enabled=True,
+            idem_seed="test-s4-live-1",
+            sleep_fn=lambda s: waited_durations.append(s),
+            legs=[
+                {
+                    "role": "safe_anchor",
+                    "ticker": "KXGOLDD-26DEC2117-T4330.00",
+                    "side": "YES",
+                    "count": 5,
+                    "price_cents": 50,
+                    "bid_cents": 47,  # spread = 3c >= 2c -> triggers Maker-First at 49c!
+                    "fair_cents": 84.0,
+                }
+            ],
+        )
+
+        assert waited_durations == [5.0]
+        assert cancelled_order_ids == ["mkr-order-1"]
+        assert len(recorded_orders) == 3
+
+        mkr_ord, tkr_ord, sell_ord = recorded_orders
+        # 1) Maker buy YES -> V2 side="bid" at ask - 1 = 49c ("0.4900") for 5 contracts
+        assert mkr_ord["side"] == "bid"
+        assert mkr_ord["price"] == "0.4900"
+        assert int(mkr_ord["count"]) == 5
+        # 2) Post-cancel confirmed_maker_filled == 3 -> Supplementary Taker buy MUST be for remaining = 5 - 3 = 2 ONLY!
+        assert tkr_ord["side"] == "bid"
+        assert tkr_ord["price"] == "0.5000"
+        assert int(tkr_ord["count"]) == 2
+        # 3) Total confirmed filled = 3 + 2 = 5. Existing resting sell = 1.
+        #    Fill-Gated Free-Roll sell YES -> V2 side="ask", reduce_only=True, count <= (5 - 1 = 4)!
+        assert sell_ord["side"] == "ask"
+        assert sell_ord["reduce_only"] is True
+        assert int(sell_ord["count"]) <= 4
+
+        leg_out = live_exec["results"][0]
+        assert leg_out["maker_filled_count"] == 3
+        assert leg_out["taker_filled_count"] == 2
+        assert leg_out["filled_count"] == 5
+
+        # Fill-Gated safety: if confirmed_filled_count == 0, place_fill_gated_sell_order MUST return None (0 orders)!
+        no_sell = km.place_fill_gated_sell_order(
+            mode="live",
+            ticker="KXGOLDD-26DEC2117-T4330.00",
+            side="YES",
+            confirmed_filled_count=0,
+            requested_sell_count=5,
+            tp_price_cents=82,
+        )
+        assert no_sell is None
+
+        # 3) Partial Free-Roll Reconciliation (`OPEN` -> `FREEROLL_RUNNER` -> `SETTLED_WIN` at 17:00 ET)
+        # Use pending target_date `2026-12-21` so Step A tests pure intraday Free-Roll hit before 17:00 ET settlement
+        partial_rep = {
+            "report_id": "rep-s4-freeroll-runner",
+            "idempotency_key": "daily:2026-12-21:KXGOLDD-26DEC2117:DRY_RUN",
+            "strategy_id": "strategy_4_adaptive_hybrid_freeroll",
+            "is_locked_final": True,
+            "created_at_utc": "2026-12-21T14:00:00Z",
+            "created_at_et": "2026-12-21 09:00:00 EST",
+            "updated_at_utc": "2026-12-21T14:00:00Z",
+            "updated_at_et": "2026-12-21 09:00:00 EST",
+            "closed_at_utc": None,
+            "closed_at_et": None,
+            "source": "AUTOPILOT",
+            "execution_mode": "DRY_RUN",
+            "profile_id": "gold",
+            "timeframe": "daily",
+            "target_date": "2026-12-21",
+            "event_ticker": "KXGOLDD-26DEC2117",
+            "series_ticker": "KXGOLDD",
+            "configured_chain_id": "ens_ref3_aligned",
+            "chain_id": "ens_ref3_aligned",
+            "chain_name": "Ensemble Ref3",
+            "is_ensemble": True,
+            "predicted_dir": "UP",
+            "recommended_side": "YES",
+            "unique_twins_count": 7,
+            "up_twins": 5,
+            "down_twins": 2,
+            "confidence_pct": 71.4,
+            "base_price": 3710.0,
+            "base_price_source": "kalshi_implied_spot",
+            "implied_spot_price": 3710.0,
+            "consensus_sizing": {"tier": "FULL", "effective_multiplier": 1.0, "barbell_split_label": "50/30/20"},
+            "member_votes": [],
+            "best_candidate_snapshot": None,
+            "legs": [
+                {
+                    "role": "safe_anchor",
+                    "role_label": "پله ۱ · لنگر ATM",
+                    "weight_pct": 100,
+                    "order_id": "paper-fr-1",
+                    "ticker": "KXGOLDD-26DEC2117-T3705.00",
+                    "strike_display": "> $3,705.00",
+                    "strike_type": "greater",
+                    "floor_strike": 3705.0,
+                    "cap_strike": None,
+                    "side": "YES",
+                    "raw_contracts": 10,
+                    "contracts": 10,
+                    "filled_contracts": 10,
+                    "entry_price_cents": 50,
+                    "fair_cents": 82.0,
+                    "win_twins": 6,
+                    "total_twins": 7,
+                    "net_edge_cents": 30.0,
+                    "ev_per_dollar": 0.58,
+                    "ev_per_dollar_pct": 58.0,
+                    "raw_quarter_kelly_pct": 10.0,
+                    "adjusted_quarter_kelly_pct": 10.0,
+                    "fee_dollars": 0.18,
+                    "total_cost_usd": 5.18,
+                    "max_payout_usd": 10.0,
+                    "auto_tp_cents": 80,
+                    "tp_sell_contracts": 7,
+                    "freeroll_sell_count": 7,
+                    "runner_contracts": 3,
+                    "exit_strategy": "FREEROLL_PARTIAL_PLUS_RUNNER",
+                    "freeroll_tp_filled": False,
+                    "freeroll_tp_payout_usd": None,
+                    "current_bid_cents": 50,
+                    "exit_price_cents": None,
+                    "exit_fee_usd": 0.0,
+                    "payout_usd": None,
+                    "unrealized_pnl_usd": -0.18,
+                    "realized_pnl_usd": None,
+                    "leg_status": "OPEN",
+                    "settlement_gold_price": None,
+                    "exited_at": None,
+                }
+            ],
+            "total_contracts": 10,
+            "total_cost_usd": 5.18,
+            "total_fee_usd": 0.18,
+            "open_exposure_usd": 5.18,
+            "unrealized_pnl_usd": -0.18,
+            "realized_pnl_usd": None,
+            "net_pnl_usd": -0.18,
+            "roi_pct": -3.47,
+            "status": "OPEN",
+            "status_label_fa": "پوزیشن باز (در جریان)",
+            "exit_reason_fa": "در انتظار حد سود یا تسویه ساعت ۱۷:۰۰",
+            "settlement_gold_price": None,
+            "decision_log": [],
+        }
+        app.state.autopilot._save_reports([partial_rep])
+
+        # Step A: Intraday Bid hits 81c (>= 80c Free-Roll TP) while market still open -> transitions to FREEROLL_RUNNER!
+        monkeypatch.setattr(
+            km,
+            "_cached_public_get",
+            lambda cache_key, endpoint_path, params=None, force_refresh=False: {
+                "market": {
+                    "ticker": "KXGOLDD-26DEC2117-T3705.00",
+                    "status": "open",
+                    "strike_type": "greater",
+                    "floor_strike": 3705.0,
+                    "yes_bid_dollars": "0.8100",
+                    "yes_ask_dollars": "0.8300",
+                }
+            },
+        )
+        c.post("/api/reports/reconcile")
+        rep_mid = c.get("/api/reports/daily").json()["reports"][0]
+        assert rep_mid["status"] == "FREEROLL_RUNNER"
+        assert rep_mid["legs"][0]["leg_status"] == "FREEROLL_RUNNER"
+        assert rep_mid["legs"][0]["freeroll_tp_filled"] is True
+
+        # Step B: 17:00 ET settlement arrives on Kalshi at $3,740.00 (> $3,705.00 -> YES wins $1.00 on 3 free Runners!)
+        monkeypatch.setattr(
+            km,
+            "_cached_public_get",
+            lambda cache_key, endpoint_path, params=None, force_refresh=False: {
+                "market": {
+                    "ticker": "KXGOLDD-26DEC2117-T3705.00",
+                    "status": "settled",
+                    "result": "yes",
+                    "expiration_value": "3740.00",
+                    "strike_type": "greater",
+                    "floor_strike": 3705.0,
+                }
+            },
+        )
+        c.post("/api/reports/reconcile")
+        rep_done = c.get("/api/reports/daily").json()["reports"][0]
+        assert rep_done["status"] == "SETTLED_WIN"
+        assert rep_done["legs"][0]["leg_status"] == "SETTLED_WIN"
+        # 7 contracts sold @ 80c (less maker exit fee) + 3 runner contracts settled @ $1.00 (0 exit fee) > $8.50 payout!
+        assert rep_done["legs"][0]["payout_usd"] > 8.50
+        assert rep_done["realized_pnl_usd"] == pytest.approx(
+            round(rep_done["legs"][0]["payout_usd"] - 5.18, 2), abs=1e-6
+        )
+
+
+def test_strategy4_backward_compatibility_with_legacy_2leg_reports_and_live_volume_preservation(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """
+    Strategy 4 Lock 5 (`/app/data` Volume Preservation & Legacy 2-Leg Schema Backward Compatibility):
+    - Pre-existing `kalshi_auth.json`, `autopilot_config.json` in `LIVE` (`08:35..15:45 ET`), and legacy 2-leg
+      records in `daily_position_reports.json` (missing all Strategy 4 fields) are preserved 100% intact on startup.
+    - `GET /api/reports/daily`, `POST /api/reports/reconcile`, and `GET /api/reports/export.xlsx` read, reconcile,
+      and export legacy 2-leg records without errors, resets, or `NaN`/`Infinity`.
+    """
+    import json as _json
+    from cryptography.hazmat.primitives import serialization
+    from cryptography.hazmat.primitives.asymmetric import ed25519
+
+    vol_dir = tmp_path / "prod_app_data_volume"
+    vol_dir.mkdir(parents=True, exist_ok=True)
+
+    priv_vol = ed25519.Ed25519PrivateKey.generate()
+    pem_vol = priv_vol.private_bytes(
+        encoding=serialization.Encoding.PEM,
+        format=serialization.PrivateFormat.PKCS8,
+        encryption_algorithm=serialization.NoEncryption(),
+    ).decode("utf-8")
+
+    auth_payload = {
+        "api_key_id": "prod-kalshi-key-keep-intact",
+        "private_key_pem": pem_vol,
+        "env": "prod",
+        "dry_run": False,
+        "max_order_usd": 50.0,
+        "max_daily_exposure_usd": 200.0,
+        "paper_bankroll_usd": 1000.0,
+    }
+    ap_live_payload = {
+        "enabled": True,
+        "execution_mode": "LIVE",
+        "daily_enabled": True,
+        "weekly_enabled": False,
+        "daily_chain_id": "ens_ref3_aligned",
+        "weekly_chain_id": "weekly_ens_ref3_aligned",
+        "entry_window_start_et": "08:35",
+        "entry_window_cutoff_et": "15:45",
+        "poll_interval_sec": 60,
+        "min_consensus_level": "CAUTIOUS",
+        "min_net_edge_cents": 2.0,
+        "max_budget_usd": 50.0,
+        "consensus_sizing_enabled": True,
+        "auto_tp_enabled": True,
+        "auto_sync_sheets": True,
+    }
+    legacy_2leg_reports = [
+        {
+            "report_id": "legacy-2leg-live-open",
+            "idempotency_key": "daily:2026-12-18:KXGOLDD-26DEC1817:LIVE",
+            "is_locked_final": True,
+            "created_at_utc": "2026-12-18T14:10:00Z",
+            "created_at_et": "2026-12-18 09:10:00 EST",
+            "updated_at_utc": "2026-12-18T14:10:00Z",
+            "updated_at_et": "2026-12-18 09:10:00 EST",
+            "closed_at_utc": None,
+            "closed_at_et": None,
+            "source": "AUTOPILOT",
+            "execution_mode": "LIVE",
+            "profile_id": "gold",
+            "timeframe": "daily",
+            "target_date": "2026-12-18",
+            "event_ticker": "KXGOLDD-26DEC1817",
+            "series_ticker": "KXGOLDD",
+            "configured_chain_id": "ens_ref3_aligned",
+            "chain_id": "ens_ref3_aligned",
+            "chain_name": "Ensemble Ref3",
+            "is_ensemble": True,
+            "predicted_dir": "UP",
+            "recommended_side": "YES",
+            "unique_twins_count": 8,
+            "up_twins": 6,
+            "down_twins": 2,
+            "confidence_pct": 75.0,
+            "base_price": 4310.0,
+            "base_price_source": "kalshi_implied_spot",
+            "implied_spot_price": 4310.0,
+            "tp1": {"price": 4322.0, "delta": 12.0, "pct": 0.28},
+            "tp2": {"price": 4335.0, "delta": 25.0, "pct": 0.58},
+            "tp3": {"price": 4350.0, "delta": 40.0, "pct": 0.93},
+            "adverse_bound": {"price": 4295.0, "delta": -15.0, "pct": -0.35},
+            "consensus_sizing": {
+                "tier": "FULL",
+                "vote_ratio_label": "3/3",
+                "effective_multiplier": 1.0,
+                "barbell_split_label": "70/30",
+            },
+            "member_votes": [],
+            "best_candidate_snapshot": None,
+            # Legacy 2-leg schema WITHOUT `ev_per_dollar_pct`, `tp_sell_contracts`, `freeroll_sell_count`, `runner_contracts`
+            "legs": [
+                {
+                    "role": "safe_anchor",
+                    "role_label": "لنگر امن (۷۰٪)",
+                    "weight_pct": 70,
+                    "order_id": "live-ord-leg1",
+                    "ticker": "KXGOLDD-26DEC1817-T4305.00",
+                    "strike_display": "> $4,305.00",
+                    "strike_type": "greater",
+                    "floor_strike": 4305.0,
+                    "cap_strike": None,
+                    "side": "YES",
+                    "raw_contracts": 70,
+                    "contracts": 70,
+                    "entry_price_cents": 48,
+                    "fair_cents": 75.0,
+                    "win_twins": 6,
+                    "total_twins": 8,
+                    "net_edge_cents": 25.2,
+                    "raw_quarter_kelly_pct": 11.5,
+                    "adjusted_quarter_kelly_pct": 11.5,
+                    "fee_dollars": 1.23,
+                    "total_cost_usd": 34.83,
+                    "max_payout_usd": 70.0,
+                    "auto_tp_cents": 73,
+                    "current_bid_cents": 49,
+                    "exit_price_cents": None,
+                    "exit_fee_usd": 0.0,
+                    "payout_usd": None,
+                    "unrealized_pnl_usd": -0.53,
+                    "realized_pnl_usd": None,
+                    "leg_status": "OPEN",
+                    "settlement_gold_price": None,
+                    "exited_at": None,
+                },
+                {
+                    "role": "sniper",
+                    "role_label": "اسنایپر (۳۰٪)",
+                    "weight_pct": 30,
+                    "order_id": "live-ord-leg2",
+                    "ticker": "KXGOLDD-26DEC1817-T4335.00",
+                    "strike_display": "> $4,335.00",
+                    "strike_type": "greater",
+                    "floor_strike": 4335.0,
+                    "cap_strike": None,
+                    "side": "YES",
+                    "raw_contracts": 75,
+                    "contracts": 75,
+                    "entry_price_cents": 18,
+                    "fair_cents": 37.5,
+                    "win_twins": 3,
+                    "total_twins": 8,
+                    "net_edge_cents": 18.4,
+                    "raw_quarter_kelly_pct": 5.6,
+                    "adjusted_quarter_kelly_pct": 5.6,
+                    "fee_dollars": 0.78,
+                    "total_cost_usd": 14.28,
+                    "max_payout_usd": 75.0,
+                    "auto_tp_cents": 36,
+                    "current_bid_cents": 19,
+                    "exit_price_cents": None,
+                    "exit_fee_usd": 0.0,
+                    "payout_usd": None,
+                    "unrealized_pnl_usd": -0.03,
+                    "realized_pnl_usd": None,
+                    "leg_status": "OPEN",
+                    "settlement_gold_price": None,
+                    "exited_at": None,
+                },
+            ],
+            "total_contracts": 145,
+            "total_cost_usd": 49.11,
+            "total_fee_usd": 2.01,
+            "open_exposure_usd": 49.11,
+            "unrealized_pnl_usd": -0.56,
+            "realized_pnl_usd": None,
+            "net_pnl_usd": -0.56,
+            "roi_pct": -1.14,
+            "status": "OPEN",
+            "status_label_fa": "پوزیشن باز (در جریان)",
+            "exit_reason_fa": "در انتظار حد سود یا تسویه ساعت ۱۷:۰۰",
+            "settlement_gold_price": None,
+            "decision_log": ["Legacy 2-leg LIVE record on persistent volume"],
+        }
+    ]
+
+    (vol_dir / "kalshi_auth.json").write_text(_json.dumps(auth_payload, indent=2), encoding="utf-8")
+    (vol_dir / "autopilot_config.json").write_text(_json.dumps(ap_live_payload, indent=2), encoding="utf-8")
+    (vol_dir / "daily_position_reports.json").write_text(
+        _json.dumps(legacy_2leg_reports, ensure_ascii=False, indent=2),
+        encoding="utf-8",
+    )
+
+    app = create_app(data_dir=vol_dir)
+    with TestClient(app) as c:
+        # 1) LIVE config and kalshi_auth.json untouched on startup
+        ap_st = c.get("/api/autopilot/status").json()
+        assert ap_st["strategy_id"] == "strategy_4_adaptive_hybrid_freeroll"
+        assert "14¢–62¢" in ap_st["strategy_badge_fa"]
+        assert ap_st["config"]["enabled"] is True
+        assert ap_st["config"]["execution_mode"] == "LIVE"
+        assert ap_st["config"]["entry_window_start_et"] == "08:35"
+        assert ap_st["config"]["entry_window_cutoff_et"] == "15:45"
+
+        k_st = c.get("/api/kalshi/status").json()
+        assert k_st["connected"] is True
+        assert k_st["credential_source"] == "volume_file"
+        assert k_st["env"] == "prod"
+        assert k_st["max_daily_exposure_usd"] == 200.0
+        # Verify files on disk were NOT overwritten or reset during startup
+        assert _json.loads((vol_dir / "kalshi_auth.json").read_text(encoding="utf-8")) == auth_payload
+        assert _json.loads((vol_dir / "autopilot_config.json").read_text(encoding="utf-8")) == ap_live_payload
+
+        # 2) Legacy 2-leg report loads and exports `.xlsx` cleanly without NaN/Inf
+        r_list = c.get("/api/reports/daily")
+        assert r_list.status_code == 200
+        assert b"NaN" not in r_list.content and b"Infinity" not in r_list.content
+        loaded_reps = r_list.json()["reports"]
+        assert len(loaded_reps) == 1
+        assert loaded_reps[0]["report_id"] == "legacy-2leg-live-open"
+        assert len(loaded_reps[0]["legs"]) == 2
+
+        r_xlsx = c.get("/api/reports/export.xlsx")
+        assert r_xlsx.status_code == 200
+        assert len(r_xlsx.content) > 1500
+
+        # 3) Reconciling legacy 2-leg record works seamlessly (when settled at $4,340 -> both legs win $1.00)
+        # Also stub fetch_portfolio_blotter so LIVE reconcile does not attempt an outbound call to api.elections.kalshi.com
+        monkeypatch.setattr(
+            app.state.kalshi_manager,
+            "fetch_portfolio_blotter",
+            lambda settled_close_by_date=None, gold_series_prefixes=None: {
+                "connected": True,
+                "live_error": None,
+                "resting_orders": [],
+                "positions": [],
+            },
+        )
+        monkeypatch.setattr(
+            app.state.kalshi_manager,
+            "_cached_public_get",
+            lambda cache_key, endpoint_path, params=None, force_refresh=False: {
+                "market": {
+                    "ticker": endpoint_path.split("/")[-1],
+                    "status": "settled",
+                    "result": "yes",
+                    "expiration_value": "4340.00",
+                    "strike_type": "greater",
+                    "floor_strike": 4305.0 if "4305" in endpoint_path else 4335.0,
+                }
+            },
+        )
+        r_rec = c.post("/api/reports/reconcile")
+        assert r_rec.status_code == 200
+        rec_rep = c.get("/api/reports/daily").json()["reports"][0]
+        assert rec_rep["status"] == "SETTLED_WIN"
+        assert rec_rep["realized_pnl_usd"] == pytest.approx(round(145.0 - 49.11, 2), abs=1e-6)

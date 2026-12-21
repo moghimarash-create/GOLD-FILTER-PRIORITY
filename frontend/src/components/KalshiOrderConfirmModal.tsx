@@ -48,7 +48,10 @@ export interface BarbellLegDraft {
   priceCents: number;
   fairCents: number;
   enableAutoTp: boolean;
-  autoTpCents: number;
+  autoTpCents: number | null;
+  tpSellCount?: number | null;
+  runnerContracts?: number;
+  evPerDollarPct?: number | null;
   strikeType?: string | null;
   floorStrike?: number | null;
   capStrike?: number | null;
@@ -63,6 +66,7 @@ export interface BarbellOrderDraft {
   splitLabel?: string;
   sizingMultiplier?: number;
   consensusBadgeText?: string;
+  strategyBadgeFa?: string;
   legs: BarbellLegDraft[];
 }
 
@@ -201,7 +205,8 @@ export const KalshiOrderConfirmModal: React.FC<Props> = ({
             count: lg.count,
             price_cents: lg.priceCents,
             time_in_force: 'good_till_canceled',
-            auto_tp_cents: lg.enableAutoTp ? lg.autoTpCents : null,
+            auto_tp_cents: lg.enableAutoTp && lg.autoTpCents ? lg.autoTpCents : null,
+            tp_sell_count: lg.enableAutoTp && lg.autoTpCents ? (lg.tpSellCount ?? null) : null,
             strike_type: lg.strikeType,
             floor_strike: lg.floorStrike,
             cap_strike: lg.capStrike,
@@ -508,13 +513,18 @@ export const KalshiOrderConfirmModal: React.FC<Props> = ({
             </>
             )
           ) : (
-            /* Dynamic Consensus-Scaled Barbell Summary */
+            /* Dynamic Consensus-Scaled Strategy 4 Hybrid Basket Summary */
             <div className="space-y-2.5">
               <div className="flex flex-wrap items-center justify-between gap-2">
                 <div className="font-extrabold text-slate-800">
-                  خلاصه سبد باربل {draft.splitLabel ? `(${draft.splitLabel})` : ''} · {draft.legs.length}{' '}
-                  پایه هم‌جهت با سیگنال {draft.predictedDir}:
+                  خلاصه سبد هیبرید {draft.splitLabel ? `(${draft.splitLabel})` : ''} · {draft.legs.length}{' '}
+                  پله هم‌جهت با سیگنال {draft.predictedDir}:
                 </div>
+                {draft.strategyBadgeFa && (
+                  <span className="rounded-lg border border-emerald-400 bg-emerald-50 px-2.5 py-0.5 text-[11px] font-extrabold text-emerald-950">
+                    {draft.strategyBadgeFa}
+                  </span>
+                )}
                 {draft.consensusBadgeText && (
                   <span className="rounded-lg border border-amber-300 bg-amber-50 px-2.5 py-0.5 text-[11px] font-extrabold text-amber-950">
                     {draft.consensusBadgeText}
@@ -533,14 +543,32 @@ export const KalshiOrderConfirmModal: React.FC<Props> = ({
                   priceCents: lg.priceCents,
                   count: lg.count,
                 });
+                const cEff = lg.priceCents / 100 + met.activeFeeDollars / Math.max(1, lg.count);
+                const evPct =
+                  typeof lg.evPerDollarPct === 'number'
+                    ? lg.evPerDollarPct
+                    : cEff > 0
+                    ? ((lg.fairCents / 100 - cEff) / cEff) * 100
+                    : 0;
+                const effTpCnt =
+                  lg.enableAutoTp && lg.autoTpCents
+                    ? Math.min(lg.count, Math.max(1, lg.tpSellCount ?? lg.count))
+                    : 0;
+                const effRunnerCnt = Math.max(0, lg.count - effTpCnt);
                 return (
                   <div
                     key={lg.ticker}
                     className="rounded-xl border border-slate-200 bg-slate-50 p-3 space-y-1.5"
                   >
-                    <div className="flex items-center justify-between">
+                    <div className="flex items-center justify-between gap-2">
                       <span className="font-extrabold text-slate-900">{lg.roleLabel}</span>
-                      <span className="font-mono font-bold text-xs ltr-num">{lg.ticker}</span>
+                      <div className="flex items-center gap-1.5">
+                        <span className="rounded bg-emerald-100 border border-emerald-300 px-1.5 py-0.2 font-mono text-[10px] font-extrabold text-emerald-950 ltr-num">
+                          EV/$: {evPct >= 0 ? '+' : ''}
+                          {evPct.toFixed(1)}%
+                        </span>
+                        <span className="font-mono font-bold text-xs ltr-num">{lg.ticker}</span>
+                      </div>
                     </div>
                     <div className="flex flex-wrap items-center justify-between gap-2 text-[11px] font-mono ltr-num">
                       <span>
@@ -551,18 +579,28 @@ export const KalshiOrderConfirmModal: React.FC<Props> = ({
                         {met.totalCostDollars.toFixed(2)} | Payout: ${met.maxPayoutDollars.toFixed(2)}
                       </span>
                     </div>
-                    <div className="text-[10px] font-mono text-slate-500 ltr-num flex justify-between">
+                    <div className="text-[10px] font-mono text-slate-500 ltr-num flex flex-wrap justify-between gap-1">
                       <span>
                         V2: side=&quot;{v2.side}&quot;, price=&quot;{v2.price}&quot;, count=&quot;{v2.count}&quot;
                       </span>
-                      {lg.enableAutoTp && <span className="text-amber-800 font-bold">Auto-TP @ {lg.autoTpCents}¢</span>}
+                      {effTpCnt > 0 && lg.autoTpCents ? (
+                        <span className="text-amber-900 font-bold">
+                          {lg.role === 'safe_anchor' ? 'Free-Roll Sell' : 'Auto-TP'}: {effTpCnt}× @{' '}
+                          {lg.autoTpCents}¢
+                          {effRunnerCnt > 0 ? ` | Runner: ${effRunnerCnt}× → $1.00` : ''}
+                        </span>
+                      ) : (
+                        <span className="text-indigo-800 font-bold">
+                          Runner: {lg.count}× → $1.00 (نگهداری تا تسویه ۱۷:۰۰)
+                        </span>
+                      )}
                     </div>
                   </div>
                 );
               })}
               <div className="rounded-lg border border-slate-200 bg-white px-3 py-2 flex items-center justify-between text-[11px]">
                 <span className="font-bold text-slate-600">
-                  مجموع کل هزینه سبد باربل (با کارمزد کالشی):
+                  مجموع کل هزینه سبد هیبرید (با کارمزد کالشی):
                 </span>
                 <span className="font-mono font-extrabold text-slate-950 ltr-num">
                   $

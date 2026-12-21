@@ -703,6 +703,7 @@ export const DailyReportTab: React.FC<Props> = ({
                   type="number"
                   min={5}
                   max={3600}
+                  step="1"
                   value={configDraft.poll_interval_sec}
                   onChange={(e) =>
                     setConfigDraft((prev) => ({
@@ -714,6 +715,35 @@ export const DailyReportTab: React.FC<Props> = ({
                 />
               </div>
             </div>
+
+            {(() => {
+              const parseMins = (s: string): number | null => {
+                const m = /^([01]\d|2[0-3]):([0-5]\d)$/.exec((s || '').trim());
+                return m ? Number(m[1]) * 60 + Number(m[2]) : null;
+              };
+              const sMins = parseMins(configDraft.entry_window_start_et);
+              const cMins = parseMins(configDraft.entry_window_cutoff_et);
+              if (sMins !== null && cMins !== null && sMins > cMins) {
+                if (sMins >= 18 * 60) {
+                  return (
+                    <div
+                      data-testid="autopilot-overnight-window-hint"
+                      className="rounded-md bg-indigo-50 border border-indigo-200 px-2 py-1 text-[10px] font-bold text-indigo-900"
+                    >
+                      🌙 پنجره شبِ قبل (T-1 → T): از{' '}
+                      <span className="font-mono ltr-num">{configDraft.entry_window_start_et}</span> عصر روز قبل تا{' '}
+                      <span className="font-mono ltr-num">{configDraft.entry_window_cutoff_et}</span> روز هدف (ET)
+                    </div>
+                  );
+                }
+                return (
+                  <div className="rounded-md bg-rose-50 border border-rose-300 px-2 py-1 text-[10px] font-bold text-rose-800">
+                    ⚠️ برای پنجره شبِ قبل (T-1 → T)، ساعت شروع باید از ۱۸:۰۰ ET به بعد باشد.
+                  </div>
+                );
+              }
+              return null;
+            })()}
 
             <div className="space-y-1">
               <label className="block text-[11px] font-bold text-slate-700">

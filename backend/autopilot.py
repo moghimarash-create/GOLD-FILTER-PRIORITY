@@ -120,6 +120,28 @@ def _parse_hhmm_minutes(val: str, field_label: str) -> Tuple[str, int]:
     return f"{hh:02d}:{mm:02d}", hh * 60 + mm
 
 
+def _is_ny_clock_in_window(
+    ny_dt: datetime.datetime,
+    start_mins: int,
+    cutoff_mins: int,
+) -> bool:
+    """
+    Return True when `ny_dt` falls inside the configured ET entry window:
+    - Same-day (`start_mins < cutoff_mins`): Mon–Fri and `start_mins <= now_mins <= cutoff_mins`.
+    - Overnight `T-1 -> T` (`start_mins > cutoff_mins`, `start >= 18:00`):
+      evening `T-1` leg (`now_mins >= start_mins` on Sun–Thu) or daytime `T` leg (`now_mins <= cutoff_mins` on Mon–Fri).
+    """
+    now_mins = ny_dt.hour * 60 + ny_dt.minute
+    wd = ny_dt.weekday()
+    if start_mins < cutoff_mins:
+        return (wd < 5) and (start_mins <= now_mins <= cutoff_mins)
+    if start_mins > cutoff_mins:
+        is_t_minus_1_evening = (wd in (6, 0, 1, 2, 3)) and (now_mins >= start_mins)
+        is_t_daytime = (0 <= wd <= 4) and (now_mins <= cutoff_mins)
+        return is_t_minus_1_evening or is_t_daytime
+    return False
+
+
 def _format_et_str(dt_utc: datetime.datetime) -> str:
     ny = dt_utc.astimezone(NY_TZ)
     tz_abbr = ny.tzname() or "ET"
@@ -246,9 +268,14 @@ class AutoPilotScheduler:
             str(candidate.get("entry_window_cutoff_et") or "15:45"),
             "پایان پنجره ورود (ET)",
         )
-        if start_mins >= cutoff_mins:
+        if start_mins == cutoff_mins:
             raise ValueError(
-                f"ساعت شروع پنجره ورود ({start_hm} ET) باید قبل از ساعت پایان پنجره ({cutoff_hm} ET) باشد."
+                f"ساعت شروع پنجره ورود ({start_hm} ET) و پایان پنجره ({cutoff_hm} ET) نمی‌توانند یکسان باشند."
+            )
+        if start_mins > cutoff_mins and start_mins < 18 * 60:
+            raise ValueError(
+                f"برای پنجره شبِ قبل (T-1 → T) ساعت شروع ({start_hm} ET) باید از ۱۸:۰۰ ET به بعد باشد؛ "
+                f"برای پنجره همان روز ساعت شروع باید قبل از پایان ({cutoff_hm} ET) باشد."
             )
 
         min_cons = str(candidate.get("min_consensus_level") or "CAUTIOUS").strip().upper()
@@ -321,10 +348,16 @@ class AutoPilotScheduler:
                 if validated["enabled"]
                 else "خاموش"
             )
+            _, s_m = _parse_hhmm_minutes(validated["entry_window_start_et"], "start")
+            _, c_m = _parse_hhmm_minutes(validated["entry_window_cutoff_et"], "cutoff")
+            win_lbl = (
+                f"{validated['entry_window_start_et']} (T-1) تا {validated['entry_window_cutoff_et']} (T) ET"
+                if s_m > c_m
+                else f"{validated['entry_window_start_et']} تا {validated['entry_window_cutoff_et']} ET"
+            )
             self._push_event(
                 "INFO",
-                f"تنظیمات اتوپایلوت ذخیره شد · وضعیت: {state_txt} · پنجره ورود: "
-                f"{validated['entry_window_start_et']} تا {validated['entry_window_cutoff_et']} ET.",
+                f"تنظیمات اتوپایلوت ذخیره شد · وضعیت: {state_txt} · پنجره ورود: {win_lbl}.",
             )
             return validated
 
@@ -962,8 +995,13 @@ class AutoPilotScheduler:
             start_d = t_date
             end_d = t_date
 
+        eff_start_d = (
+            start_d - datetime.timedelta(days=1)
+            if start_mins > cutoff_mins
+            else start_d
+        )
         target_window_start_dt = datetime.datetime(
-            start_d.year, start_d.month, start_d.day, sh, sm, 0, tzinfo=NY_TZ
+            eff_start_d.year, eff_start_d.month, eff_start_d.day, sh, sm, 0, tzinfo=NY_TZ
         )
         target_window_cutoff_dt = datetime.datetime(
             end_d.year, end_d.month, end_d.day, ch, cm, 0, tzinfo=NY_TZ
@@ -1137,7 +1175,7 @@ class AutoPilotScheduler:
             cfg = self.get_config()
             _, start_mins = _parse_hhmm_minutes(cfg["entry_window_start_et"], "start")
             _, cutoff_mins = _parse_hhmm_minutes(cfg["entry_window_cutoff_et"], "cutoff")
-            clock_in_window = (now_et_dt.weekday() < 5) and (start_mins <= now_mins <= cutoff_mins)
+            clock_in_window = _is_ny_clock_in_window(now_et_dt, start_mins, cutoff_mins)
 
             # Step A: Always monitor, mark-to-market, Auto-TP & settle open positions
             reconcile_summary = self.reconcile_open_positions(now_utc=dt_now)
@@ -1383,7 +1421,7 @@ class AutoPilotScheduler:
             timeframe == "weekly"
             and not is_before_window
             and not is_past_cutoff
-            and (now_et_dt.weekday() >= 5 or not (start_mins <= now_mins <= cutoff_mins))
+            and not _is_ny_clock_in_window(now_et_dt, start_mins, cutoff_mins)
         )
         in_target_window = (not is_before_window) and (not is_past_cutoff) and (not is_weekly_off_hours)
 
@@ -1908,6 +1946,7 @@ class AutoPilotScheduler:
         )
         return {
             "action": "ORDER_PLACED",
+            "in_target_window": in_target_window,
             "report_id": report_id,
             "target_date": target_date,
             "event_ticker": event_ticker,
@@ -2163,7 +2202,7 @@ class AutoPilotScheduler:
         cfg = self.get_config()
         _, start_mins = _parse_hhmm_minutes(cfg["entry_window_start_et"], "start")
         _, cutoff_mins = _parse_hhmm_minutes(cfg["entry_window_cutoff_et"], "cutoff")
-        in_window = (ny_now.weekday() < 5) and (start_mins <= now_mins <= cutoff_mins)
+        in_window = _is_ny_clock_in_window(ny_now, start_mins, cutoff_mins)
 
         reports = self._load_reports()
         open_positions_count = sum(1 for r in reports if r.get("status") == "OPEN")
@@ -2194,7 +2233,12 @@ class AutoPilotScheduler:
             today_cycle_label_fa = "در پنجره ورود · آماده شکار"
         else:
             today_cycle_state = "WAITING_FOR_WINDOW"
-            today_cycle_label_fa = f"در انتظار پنجره ورود ({cfg['entry_window_start_et']} ET)"
+            win_wait_lbl = (
+                f"{cfg['entry_window_start_et']} T-1 → {cfg['entry_window_cutoff_et']} ET"
+                if start_mins > cutoff_mins
+                else f"{cfg['entry_window_start_et']} ET"
+            )
+            today_cycle_label_fa = f"در انتظار پنجره ورود ({win_wait_lbl})"
 
         k_status = self.kalshi_manager.get_public_status()
         return {

@@ -4457,4 +4457,279 @@ def test_delete_daily_report_unlocks_skipped_and_dry_run_blocks_live_400_and_enf
         assert authed_del.status_code == 400
 
 
+def test_kalshi_max_daily_usd_200_persistence_and_html5_step_validation(tmp_path: Path) -> None:
+    """
+    Verifies:
+    1) `POST /api/kalshi/config` cleanly accepts and persists `max_daily_exposure_usd = 200`
+       (and round dollar values 50, 100, 200, 500) plus `paper_bankroll_usd = 1000`.
+    2) Frontend dollar inputs in `KalshiAccountModal.tsx` and `DailyReportTab.tsx` use `step="1"`
+       (never `min=1 step=5` or `min=10 step=50`), preventing HTML5 `196 and 201` stepMismatch errors on 200.
+    """
+    import re as _re
+
+    repo_root = Path(__file__).resolve().parent.parent
+    modal_src = (repo_root / "frontend" / "src" / "components" / "KalshiAccountModal.tsx").read_text(
+        encoding="utf-8"
+    )
+    report_src = (repo_root / "frontend" / "src" / "components" / "DailyReportTab.tsx").read_text(
+        encoding="utf-8"
+    )
+
+    assert 'step="5"' not in modal_src
+    assert 'step="50"' not in modal_src
+    for test_id in ("kalshi-max-order-input", "kalshi-max-daily-input", "kalshi-paper-bankroll-input"):
+        m = _re.search(rf"<input[^>]*data-testid=\"{test_id}\"[^>]*/>", modal_src, flags=_re.DOTALL)
+        if not m:
+            # Attribute order check across multiline <input ... />
+            idx = modal_src.index(f'data-testid="{test_id}"')
+            start_tag = modal_src.rfind("<input", 0, idx)
+            end_tag = modal_src.index("/>", idx) + 2
+            tag_block = modal_src[start_tag:end_tag]
+        else:
+            tag_block = m.group(0)
+        assert 'step="1"' in tag_block, f"{test_id} must use step=\"1\""
+
+    idx_budget = report_src.index('data-testid="autopilot-max-budget-input"')
+    budget_block = report_src[report_src.rfind("<input", 0, idx_budget) : report_src.index("/>", idx_budget) + 2]
+    assert "min={1}" in budget_block and 'step="1"' in budget_block
+
+    data_dir = tmp_path / "kalshi_cfg_200"
+    app = create_app(data_dir=data_dir)
+    with TestClient(app) as c:
+        st0 = c.get("/api/kalshi/status").json()
+        assert st0["max_daily_exposure_usd"] == 200.0
+        assert st0["max_order_usd"] == 50.0
+        assert st0["paper_bankroll_usd"] == 1000.0
+
+        for daily_val in (50.0, 100.0, 200.0, 500.0):
+            r_save = c.post(
+                "/api/kalshi/config",
+                json={
+                    "max_order_usd": 50.0,
+                    "max_daily_exposure_usd": daily_val,
+                    "paper_bankroll_usd": 1000.0,
+                    "test_connection": False,
+                },
+            )
+            assert r_save.status_code == 200
+            saved_st = r_save.json()["status"]
+            assert saved_st["max_daily_exposure_usd"] == daily_val
+            assert saved_st["max_order_usd"] == 50.0
+            assert saved_st["paper_bankroll_usd"] == 1000.0
+
+        # Final save at 200 persists across restart
+        c.post(
+            "/api/kalshi/config",
+            json={
+                "max_daily_exposure_usd": 200.0,
+                "max_order_usd": 50.0,
+                "paper_bankroll_usd": 1000.0,
+                "test_connection": False,
+            },
+        )
+
+    app2 = create_app(data_dir=data_dir)
+    with TestClient(app2) as c2:
+        st2 = c2.get("/api/kalshi/status").json()
+        assert st2["max_daily_exposure_usd"] == 200.0
+        assert st2["max_order_usd"] == 50.0
+        assert st2["paper_bankroll_usd"] == 1000.0
+
+
+def test_autopilot_overnight_t_minus_1_entry_window_and_existing_volume_preservation(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """
+    Verifies:
+    1) Default AutoPilot window stays `"08:35"` to `"15:45"` ET, and any pre-existing `autopilot_config.json`
+       on persistent volume (e.g. active `LIVE` `08:35..15:45` config) is strictly preserved untouched on startup.
+    2) Overnight `T-1 -> T` window (`start > cutoff`, requiring `start >= "18:00"`):
+       - Rejects `start == cutoff` or `(start > cutoff and start < "18:00")` with HTTP 400.
+       - With `start = "20:00"` and `cutoff = "15:45"` on `target_date = "2026-12-21"`:
+         * At `T-1 19:00 ET` (`2026-12-20 19:00 EST`): returns `WAITING_FOR_WINDOW` (`in_target_window == False`) and does not lock.
+         * At `T-1 20:05 ET` (`2026-12-20 20:05 EST`): evaluates actively inside window (`in_target_window == True`) and places order!
+       - With `start = "18:30"` and `cutoff = "15:45"` under tight spreads (`tight_no_edge=True`):
+         * At `T-1 19:00 ET`: records unlocked `WAITING_FOR_EDGE` (never `SKIPPED_NO_EDGE`).
+         * Only after `T 15:45 ET` (`2026-12-21 16:00 EST`): finalizes to `SKIPPED_NO_EDGE`.
+    """
+    import datetime as _dt
+    import json as _json
+    from zoneinfo import ZoneInfo as _ZI
+
+    ny = _ZI("America/New_York")
+
+    # Part A: Pre-existing persistent volume `/app/data` LIVE config must never be overwritten or reset on startup
+    vol_dir = tmp_path / "live_volume_data"
+    vol_dir.mkdir(parents=True, exist_ok=True)
+    existing_live_ap = {
+        "enabled": True,
+        "execution_mode": "LIVE",
+        "daily_enabled": True,
+        "weekly_enabled": False,
+        "daily_chain_id": "ens_ref3_aligned",
+        "weekly_chain_id": "weekly_ens_ref3_aligned",
+        "entry_window_start_et": "08:35",
+        "entry_window_cutoff_et": "15:45",
+        "poll_interval_sec": 60,
+        "min_consensus_level": "CAUTIOUS",
+        "min_net_edge_cents": 2.0,
+        "max_budget_usd": 50.0,
+        "consensus_sizing_enabled": True,
+        "auto_tp_enabled": True,
+        "auto_sync_sheets": True,
+    }
+    (vol_dir / "autopilot_config.json").write_text(
+        _json.dumps(existing_live_ap, ensure_ascii=False, indent=2),
+        encoding="utf-8",
+    )
+    app_vol = create_app(data_dir=vol_dir)
+    with TestClient(app_vol) as c_vol:
+        loaded_cfg = c_vol.get("/api/autopilot/status").json()["config"]
+        assert loaded_cfg["enabled"] is True
+        assert loaded_cfg["execution_mode"] == "LIVE"
+        assert loaded_cfg["entry_window_start_et"] == "08:35"
+        assert loaded_cfg["entry_window_cutoff_et"] == "15:45"
+
+    # Part B: Fresh workspace defaults + Overnight T-1 -> T window evaluation
+    app = create_app(data_dir=tmp_path / "ap_overnight")
+    with TestClient(app) as c:
+        default_cfg = c.get("/api/autopilot/status").json()["config"]
+        assert default_cfg["entry_window_start_et"] == "08:35"
+        assert default_cfg["entry_window_cutoff_et"] == "15:45"
+
+        # Reject invalid overnight start < 18:00 ET and equal start == cutoff
+        r_bad_pre18 = c.post(
+            "/api/autopilot/config",
+            json={"entry_window_start_et": "17:30", "entry_window_cutoff_et": "15:45"},
+        )
+        assert r_bad_pre18.status_code == 400
+        r_bad_eq = c.post(
+            "/api/autopilot/config",
+            json={"entry_window_start_et": "15:45", "entry_window_cutoff_et": "15:45"},
+        )
+        assert r_bad_eq.status_code == 400
+
+        target_monday = "2026-12-21"
+        ar = c.post(
+            "/api/auto/run",
+            json={"timeframe": "daily", "target_date": target_monday, "chain_id": "ens_ref3_aligned"},
+        ).json()
+        _install_mutable_autopilot_kalshi_board(
+            monkeypatch,
+            app,
+            series_ticker="KXGOLDD",
+            event_ticker="KXGOLDD-26DEC2117",
+            settlement_date=target_monday,
+            p0=ar["kalshi_targets"]["base_price"],
+            tp1_price=ar["kalshi_targets"]["tp1"]["price"],
+            tp3_price=ar["kalshi_targets"]["tp3"]["price"],
+            predicted_dir=ar["predicted_dir"],
+            tight_no_edge=False,
+        )
+
+        # Save valid overnight window: 20:00 (T-1) -> 15:45 (T)
+        r_ov = c.post(
+            "/api/autopilot/config",
+            json={
+                "enabled": True,
+                "execution_mode": "DRY_RUN",
+                "daily_enabled": True,
+                "weekly_enabled": False,
+                "daily_chain_id": "ens_ref3_aligned",
+                "entry_window_start_et": "20:00",
+                "entry_window_cutoff_et": "15:45",
+                "min_consensus_level": "ANY",
+                "min_net_edge_cents": 1.5,
+                "auto_sync_sheets": False,
+            },
+        )
+        assert r_ov.status_code == 200
+        assert r_ov.json()["config"]["entry_window_start_et"] == "20:00"
+        assert r_ov.json()["config"]["entry_window_cutoff_et"] == "15:45"
+
+        # 1) At T-1 19:00 ET (Sunday 2026-12-20 19:00 EST, before 20:00 start) -> WAITING_FOR_WINDOW
+        sun_1900_utc = _dt.datetime(2026, 12, 20, 19, 0, tzinfo=ny).astimezone(_dt.timezone.utc)
+        st_1900 = app.state.autopilot.get_status(now_utc=sun_1900_utc)
+        assert st_1900["in_entry_window"] is False
+        assert st_1900["today_cycle_state"] == "WAITING_FOR_WINDOW"
+
+        cyc_1900 = app.state.autopilot.run_once_sync(
+            ignore_time_window=False,
+            now_utc=sun_1900_utc,
+            trigger_source="SCHEDULER",
+        )
+        d_1900 = cyc_1900["timeframes"]["daily"]
+        assert d_1900["action"] == "WAITING_FOR_WINDOW"
+        assert d_1900["in_target_window"] is False
+        assert d_1900["window_start_et"].startswith("2026-12-20 20:00:00")
+        assert d_1900["window_cutoff_et"].startswith("2026-12-21 15:45:00")
+        assert len(c.get("/api/reports/daily").json()["reports"]) == 0
+
+        # 2) At T-1 20:05 ET (Sunday 2026-12-20 20:05 EST, inside 20:00 T-1 .. 15:45 T window) -> ORDER_PLACED!
+        sun_2005_utc = _dt.datetime(2026, 12, 20, 20, 5, tzinfo=ny).astimezone(_dt.timezone.utc)
+        st_2005 = app.state.autopilot.get_status(now_utc=sun_2005_utc)
+        assert st_2005["in_entry_window"] is True
+
+        cyc_2005 = app.state.autopilot.run_once_sync(
+            ignore_time_window=False,
+            now_utc=sun_2005_utc,
+            trigger_source="SCHEDULER",
+        )
+        d_2005 = cyc_2005["timeframes"]["daily"]
+        assert cyc_2005["in_entry_window"] is True
+        assert d_2005["action"] == "ORDER_PLACED"
+        assert d_2005["target_date"] == target_monday
+        rep_id = d_2005["report_id"]
+
+        # Clean up test DRY_RUN report and verify 18:30 -> 15:45 tight-spread WAITING_FOR_EDGE lifecycle
+        assert c.delete(f"/api/reports/daily/{rep_id}").status_code == 200
+        _install_mutable_autopilot_kalshi_board(
+            monkeypatch,
+            app,
+            series_ticker="KXGOLDD",
+            event_ticker="KXGOLDD-26DEC2117",
+            settlement_date=target_monday,
+            p0=ar["kalshi_targets"]["base_price"],
+            tp1_price=ar["kalshi_targets"]["tp1"]["price"],
+            tp3_price=ar["kalshi_targets"]["tp3"]["price"],
+            predicted_dir=ar["predicted_dir"],
+            tight_no_edge=True,
+        )
+        assert (
+            c.post(
+                "/api/autopilot/config",
+                json={
+                    "entry_window_start_et": "18:30",
+                    "entry_window_cutoff_et": "15:45",
+                    "min_net_edge_cents": 8.0,
+                },
+            ).status_code
+            == 200
+        )
+
+        # T-1 19:00 ET is now INSIDE 18:30..15:45 -> WAITING_FOR_EDGE (unlocked), NOT SKIPPED_NO_EDGE!
+        cyc_tight_t1 = app.state.autopilot.run_once_sync(
+            ignore_time_window=False,
+            now_utc=sun_1900_utc,
+            trigger_source="SCHEDULER",
+        )
+        assert cyc_tight_t1["timeframes"]["daily"]["action"] == "WAITING_FOR_EDGE"
+        rep_w = c.get("/api/reports/daily").json()["reports"][0]
+        assert rep_w["status"] == "WAITING_FOR_EDGE"
+        assert rep_w["is_locked_final"] is False
+
+        # After T 15:45 ET (Monday 2026-12-21 16:00 EST) -> transitions to locked SKIPPED_NO_EDGE
+        mon_1600_utc = _dt.datetime(2026, 12, 21, 16, 0, tzinfo=ny).astimezone(_dt.timezone.utc)
+        cyc_after = app.state.autopilot.run_once_sync(
+            ignore_time_window=False,
+            now_utc=mon_1600_utc,
+            trigger_source="SCHEDULER",
+        )
+        assert cyc_after["timeframes"]["daily"]["action"] == "IDEMPOTENT_SKIP"
+        rep_f = c.get("/api/reports/daily").json()["reports"][0]
+        assert rep_f["status"] == "SKIPPED_NO_EDGE"
+        assert rep_f["is_locked_final"] is True
+
+
+
 

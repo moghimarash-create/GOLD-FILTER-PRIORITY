@@ -314,7 +314,7 @@ export const KalshiAccountModal: React.FC<Props> = ({
                 dir="ltr"
                 type="number"
                 min={1}
-                step="5"
+                step="1"
                 value={maxDailyUsd}
                 onChange={(e) => setMaxDailyUsd(e.target.value)}
                 data-testid="kalshi-max-daily-input"
@@ -330,7 +330,7 @@ export const KalshiAccountModal: React.FC<Props> = ({
                 dir="ltr"
                 type="number"
                 min={10}
-                step="50"
+                step="1"
                 value={paperBankrollUsd}
                 onChange={(e) => setPaperBankrollUsd(e.target.value)}
                 data-testid="kalshi-paper-bankroll-input"

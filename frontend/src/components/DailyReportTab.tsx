@@ -113,7 +113,9 @@ function statusBadgeStyle(status: string): string {
       return 'bg-emerald-600 text-white border-emerald-700';
     case 'SETTLED_LOSS':
       return 'bg-rose-100 text-rose-900 border-rose-300';
+    case 'WAITING_FOR_WINDOW':
     case 'WAITING_FOR_EDGE':
+    case 'MARKET_DATA_UNAVAILABLE':
       return 'bg-amber-100 text-amber-950 border-amber-300';
     case 'SKIPPED_LOW_CONSENSUS':
     case 'SKIPPED_NO_EDGE':
@@ -169,6 +171,7 @@ export const DailyReportTab: React.FC<Props> = ({
   const [isReconciling, setIsReconciling] = useState<boolean>(false);
   const [isExporting, setIsExporting] = useState<boolean>(false);
   const [isLoadingReports, setIsLoadingReports] = useState<boolean>(false);
+  const [deletingReportId, setDeletingReportId] = useState<string | null>(null);
 
   const notify = useCallback(
     (msg: string, isError = false) => {
@@ -330,6 +333,28 @@ export const DailyReportTab: React.FC<Props> = ({
       notify(err instanceof Error ? err.message : 'خطا در دانلود اکسل گزارش روزانه', true);
     } finally {
       setIsExporting(false);
+    }
+  };
+
+  const handleDeleteReport = async (rep: DailyPositionReport) => {
+    setDeletingReportId(rep.report_id);
+    try {
+      const res = await api.deleteDailyReport(rep.report_id);
+      if (expandedReportId === rep.report_id) {
+        setExpandedReportId(null);
+      }
+      if (res.status) {
+        setStatusData(res.status);
+        syncParentBadge(res.status);
+      } else {
+        await fetchStatus(false);
+      }
+      await fetchReports();
+      notify(res.message);
+    } catch (err: unknown) {
+      notify(err instanceof Error ? err.message : 'خطا در بازنشانی قفل و حذف رکورد', true);
+    } finally {
+      setDeletingReportId(null);
     }
   };
 
@@ -1144,7 +1169,15 @@ export const DailyReportTab: React.FC<Props> = ({
                   const isSkipped =
                     rep.status === 'SKIPPED_LOW_CONSENSUS' ||
                     rep.status === 'SKIPPED_NO_EDGE' ||
-                    rep.status === 'WAITING_FOR_EDGE';
+                    rep.status === 'WAITING_FOR_EDGE' ||
+                    rep.status === 'WAITING_FOR_WINDOW' ||
+                    rep.status === 'MARKET_DATA_UNAVAILABLE';
+                  const canDeleteOrReset =
+                    rep.execution_mode === 'DRY_RUN' ||
+                    rep.status.startsWith('SKIPPED_') ||
+                    rep.status.startsWith('WAITING_') ||
+                    rep.status === 'MARKET_DATA_UNAVAILABLE';
+                  const isDeletingThis = deletingReportId === rep.report_id;
                   const displayPnl = isClosed ? rep.realized_pnl_usd : rep.net_pnl_usd;
 
                   return (
@@ -1322,15 +1355,34 @@ export const DailyReportTab: React.FC<Props> = ({
                           )}
                         </td>
 
-                        {/* 8. Status / Exit Mode */}
+                        {/* 8. Status / Exit Mode + Unlock / Delete Test Button */}
                         <td className="px-2.5 py-2.5 text-center whitespace-nowrap">
-                          <span
-                            className={`inline-flex items-center gap-1 rounded-md border px-2 py-0.5 text-[10px] font-extrabold ${statusBadgeStyle(
-                              rep.status
-                            )}`}
-                          >
-                            <span>{rep.status_label_fa || rep.status}</span>
-                          </span>
+                          <div className="inline-flex flex-col items-center gap-1">
+                            <span
+                              className={`inline-flex items-center gap-1 rounded-md border px-2 py-0.5 text-[10px] font-extrabold ${statusBadgeStyle(
+                                rep.status
+                              )}`}
+                            >
+                              <span>{rep.status_label_fa || rep.status}</span>
+                            </span>
+                            {canDeleteOrReset && (
+                              <button
+                                type="button"
+                                data-testid={`daily-report-delete-btn-${rep.report_id}`}
+                                disabled={isDeletingThis}
+                                onClick={(e) => {
+                                  e.stopPropagation();
+                                  handleDeleteReport(rep);
+                                }}
+                                title="بازنشانی قفل ضدتکرار و حذف رکورد تست / ردشده"
+                                className="px-1.5 py-0.5 rounded border border-amber-300 bg-amber-50 hover:bg-rose-50 hover:border-rose-300 hover:text-rose-800 text-amber-950 text-[10px] font-extrabold inline-flex items-center gap-0.5 transition-colors disabled:opacity-50"
+                              >
+                                <span>
+                                  {isDeletingThis ? 'در حال حذف...' : '🔓 ریست قفل / حذف تست'}
+                                </span>
+                              </button>
+                            )}
+                          </div>
                         </td>
 
                         {/* 9. Net PnL & ROI % */}
@@ -1383,18 +1435,36 @@ export const DailyReportTab: React.FC<Props> = ({
                                   )}
                                 </div>
 
-                                {onJumpToTargetDate && (
-                                  <button
-                                    type="button"
-                                    onClick={() =>
-                                      onJumpToTargetDate(rep.timeframe, rep.target_date)
-                                    }
-                                    className="px-2.5 py-1 rounded-lg border border-sky-300 bg-sky-50 hover:bg-sky-100 text-sky-900 text-[11px] font-extrabold inline-flex items-center gap-1"
-                                  >
-                                    <span>بازکردن این تاریخ در تب اجرای خودکار</span>
-                                    <ExternalLink className="h-3 w-3" />
-                                  </button>
-                                )}
+                                <div className="flex flex-wrap items-center gap-1.5">
+                                  {canDeleteOrReset && (
+                                    <button
+                                      type="button"
+                                      data-testid={`daily-report-detail-delete-btn-${rep.report_id}`}
+                                      disabled={isDeletingThis}
+                                      onClick={() => handleDeleteReport(rep)}
+                                      className="px-2.5 py-1 rounded-lg border border-amber-300 bg-amber-50 hover:bg-rose-50 hover:border-rose-300 hover:text-rose-800 text-amber-950 text-[11px] font-extrabold inline-flex items-center gap-1 transition-colors disabled:opacity-50"
+                                    >
+                                      <span>
+                                        {isDeletingThis
+                                          ? 'در حال حذف...'
+                                          : '🔓 ریست قفل / حذف تست'}
+                                      </span>
+                                    </button>
+                                  )}
+
+                                  {onJumpToTargetDate && (
+                                    <button
+                                      type="button"
+                                      onClick={() =>
+                                        onJumpToTargetDate(rep.timeframe, rep.target_date)
+                                      }
+                                      className="px-2.5 py-1 rounded-lg border border-sky-300 bg-sky-50 hover:bg-sky-100 text-sky-900 text-[11px] font-extrabold inline-flex items-center gap-1"
+                                    >
+                                      <span>بازکردن این تاریخ در تب اجرای خودکار</span>
+                                      <ExternalLink className="h-3 w-3" />
+                                    </button>
+                                  )}
+                                </div>
                               </div>
 
                               {/* Section A: 4 Empirical Target Levels Snapshot at Entry P0 */}

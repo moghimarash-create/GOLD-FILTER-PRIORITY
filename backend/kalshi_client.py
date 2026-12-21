@@ -445,25 +445,38 @@ def parse_kalshi_price_to_cents(
     market: Dict[str, Any],
     dollars_key: str,
     cents_key: str,
+    extra_dollars_keys: Tuple[str, ...] = (),
+    extra_cents_keys: Tuple[str, ...] = (),
 ) -> Optional[float]:
     """Safely parse either V2 fixed-point dollar strings ('0.4200') or legacy cent integers (42) into 0..100¢."""
-    raw_d = market.get(dollars_key)
-    if raw_d is not None and str(raw_d).strip() != "":
-        try:
-            val = float(raw_d) * 100.0
-            if not math.isnan(val) and not math.isinf(val):
-                return round(val, 2)
-        except (TypeError, ValueError):
-            pass
-    raw_c = market.get(cents_key)
-    if raw_c is not None and str(raw_c).strip() != "":
-        try:
-            val = float(raw_c)
-            if not math.isnan(val) and not math.isinf(val):
-                return round(val, 2)
-        except (TypeError, ValueError):
-            pass
-    return None
+    fallback_zero: Optional[float] = None
+    for dk in (dollars_key, *extra_dollars_keys):
+        raw_d = market.get(dk)
+        if raw_d is not None and str(raw_d).strip() != "":
+            try:
+                val = float(raw_d) * 100.0
+                if not math.isnan(val) and not math.isinf(val):
+                    r_val = round(val, 2)
+                    if r_val > 0.0:
+                        return r_val
+                    if fallback_zero is None:
+                        fallback_zero = r_val
+            except (TypeError, ValueError):
+                pass
+    for ck in (cents_key, *extra_cents_keys):
+        raw_c = market.get(ck)
+        if raw_c is not None and str(raw_c).strip() != "":
+            try:
+                val = float(raw_c)
+                if not math.isnan(val) and not math.isinf(val):
+                    r_val = round(val, 2)
+                    if r_val > 0.0:
+                        return r_val
+                    if fallback_zero is None:
+                        fallback_zero = r_val
+            except (TypeError, ValueError):
+                pass
+    return fallback_zero
 
 
 def parse_fp_number(obj: Dict[str, Any], fp_key: str, legacy_key: str) -> float:
@@ -592,6 +605,7 @@ class KalshiTradingManager:
         self.cache_ttl_sec = cache_ttl_sec
         self._lock = threading.RLock()
         self._public_cache: Dict[str, Tuple[float, Any]] = {}
+        self._last_good_public_cache: Dict[str, Tuple[float, Any]] = {}
         self._http = httpx.Client(timeout=12.0, follow_redirects=True)
 
     # ---- Credential & Risk Configuration Persistence (0600 Permissions, Strict Redaction) ----
@@ -914,8 +928,14 @@ class KalshiTradingManager:
                 body_preview = (resp.text or "").strip()[:240]
                 if body_preview:
                     err_detail = f"Kalshi API ({resp.status_code}): {body_preview}"
+
+            if method.upper() == "GET" and resp.status_code in (429, 500, 502, 503, 504) and base != base_urls[-1]:
+                last_network_exc = RuntimeError(err_detail)
+                continue
             raise RuntimeError(err_detail)
 
+        if isinstance(last_network_exc, RuntimeError):
+            raise last_network_exc
         raise ConnectionError(
             f"عدم دسترسی شبکه به سرورهای کالشی ({', '.join(base_urls)}): {last_network_exc}"
         )
@@ -934,36 +954,91 @@ class KalshiTradingManager:
                 hit = self._public_cache.get(cache_key)
                 if hit and (now - hit[0]) <= self.cache_ttl_sec:
                     return hit[1]
-        # Public market board always reads live prod market data unless KALSHI_BASE_URL overrides
-        data = self._request_kalshi(
-            method="GET",
-            endpoint_path=endpoint_path,
-            params=params,
-            authenticated=False,
-            env_override="prod",
-        )
+        # Public market board always reads live prod market data unless KALSHI_BASE_URL overrides;
+        # on HTTP 429 or transient network errors, fall back to the last valid cached board if available.
+        try:
+            data = self._request_kalshi(
+                method="GET",
+                endpoint_path=endpoint_path,
+                params=params,
+                authenticated=False,
+                env_override="prod",
+            )
+        except Exception:
+            with self._lock:
+                stale = self._last_good_public_cache.get(cache_key) or self._public_cache.get(cache_key)
+                if stale is not None and isinstance(stale[1], dict) and stale[1]:
+                    return stale[1]
+            raise
+        ts_done = time.monotonic()
         with self._lock:
-            self._public_cache[cache_key] = (time.monotonic(), data)
+            self._public_cache[cache_key] = (ts_done, data)
+            if isinstance(data, dict) and data:
+                self._last_good_public_cache[cache_key] = (ts_done, data)
         return data
 
     @staticmethod
     def _normalize_market_dict(raw_m: Dict[str, Any], series_ticker: str = "") -> Dict[str, Any]:
-        """Normalize a Kalshi V2 market object (supporting both dollar-string and legacy cent fields)."""
+        """Normalize a Kalshi V2 market object (supporting all dollar-string, fp, best_* and legacy cent fields)."""
         ticker = str(raw_m.get("ticker") or "")
         event_ticker = str(raw_m.get("event_ticker") or "")
         inferred_series = series_ticker or (event_ticker.split("-", 1)[0] if "-" in event_ticker else "")
 
-        yes_bid = parse_kalshi_price_to_cents(raw_m, "yes_bid_dollars", "yes_bid")
-        yes_ask = parse_kalshi_price_to_cents(raw_m, "yes_ask_dollars", "yes_ask")
-        no_bid = parse_kalshi_price_to_cents(raw_m, "no_bid_dollars", "no_bid")
-        no_ask = parse_kalshi_price_to_cents(raw_m, "no_ask_dollars", "no_ask")
-        last_price = parse_kalshi_price_to_cents(raw_m, "last_price_dollars", "last_price")
+        yes_bid = parse_kalshi_price_to_cents(
+            raw_m,
+            "yes_bid_dollars",
+            "yes_bid",
+            extra_dollars_keys=("best_yes_bid_dollars", "yes_bid_fp"),
+            extra_cents_keys=("yes_bid_cents", "best_yes_bid", "best_yes_bid_cents"),
+        )
+        yes_ask = parse_kalshi_price_to_cents(
+            raw_m,
+            "yes_ask_dollars",
+            "yes_ask",
+            extra_dollars_keys=("best_yes_ask_dollars", "yes_ask_fp"),
+            extra_cents_keys=("yes_ask_cents", "best_yes_ask", "best_yes_ask_cents"),
+        )
+        no_bid = parse_kalshi_price_to_cents(
+            raw_m,
+            "no_bid_dollars",
+            "no_bid",
+            extra_dollars_keys=("best_no_bid_dollars", "no_bid_fp"),
+            extra_cents_keys=("no_bid_cents", "best_no_bid", "best_no_bid_cents"),
+        )
+        no_ask = parse_kalshi_price_to_cents(
+            raw_m,
+            "no_ask_dollars",
+            "no_ask",
+            extra_dollars_keys=("best_no_ask_dollars", "no_ask_fp"),
+            extra_cents_keys=("no_ask_cents", "best_no_ask", "best_no_ask_cents"),
+        )
+        last_price = parse_kalshi_price_to_cents(
+            raw_m,
+            "last_price_dollars",
+            "last_price",
+            extra_dollars_keys=("last_price_fp",),
+            extra_cents_keys=("last_price_cents",),
+        )
 
-        # Derive complementary quotes if only one side was populated
+        # Derive complementary quotes if only one side was populated (or placeholder 0 / 100)
         if no_ask is None and yes_bid is not None and 0.0 <= yes_bid <= 100.0:
             no_ask = round(100.0 - yes_bid, 2)
+        elif (no_ask is not None and (no_ask <= 0.0 or no_ask >= 100.0)) and (
+            yes_bid is not None and 1.0 <= yes_bid <= 99.0
+        ):
+            no_ask = round(100.0 - yes_bid, 2)
+
         if yes_ask is None and no_bid is not None and 0.0 <= no_bid <= 100.0:
             yes_ask = round(100.0 - no_bid, 2)
+        elif (yes_ask is not None and (yes_ask <= 0.0 or yes_ask >= 100.0)) and (
+            no_bid is not None and 1.0 <= no_bid <= 99.0
+        ):
+            yes_ask = round(100.0 - no_bid, 2)
+
+        if (yes_bid is None or yes_bid <= 0.0) and (no_ask is not None and 1.0 <= no_ask <= 99.0):
+            yes_bid = round(100.0 - no_ask, 2)
+        if (no_bid is None or no_bid <= 0.0) and (yes_ask is not None and 1.0 <= yes_ask <= 99.0):
+            no_bid = round(100.0 - yes_ask, 2)
 
         yes_mid: Optional[float] = None
         if yes_bid is not None and yes_ask is not None and (yes_bid > 0 or yes_ask < 100):
@@ -1059,10 +1134,12 @@ class KalshiTradingManager:
             if m.get("strike_type") not in ("greater", "greater_or_equal"):
                 continue
             fl = m.get("floor_strike")
-            yb = m.get("yes_bid_cents")
-            ya = m.get("yes_ask_cents")
-            if fl is None or yb is None or ya is None:
+            yb_raw = m.get("yes_bid_cents")
+            ya_raw = m.get("yes_ask_cents")
+            if fl is None or (yb_raw is None and ya_raw is None):
                 continue
+            yb = float(yb_raw) if yb_raw is not None else 0.0
+            ya = float(ya_raw) if ya_raw is not None else 100.0
             # Ignore completely empty 0/100 wide quotes without any side quote
             if yb <= 0.0 and ya >= 100.0:
                 continue
@@ -1202,6 +1279,9 @@ class KalshiTradingManager:
         now_utc: Optional[datetime.datetime] = None,
         consensus_sizing: Optional[Dict[str, Any]] = None,
         consensus_sizing_enabled: bool = True,
+        max_order_usd_override: Optional[float] = None,
+        min_net_edge_cents: float = 0.0,
+        anchor_daily_pending_to_spot: bool = False,
     ) -> Dict[str, Any]:
         """
         Fetch live Kalshi markets for `[daily_series, weekly_series]`, enforce strict `timeframe`
@@ -1215,6 +1295,11 @@ class KalshiTradingManager:
         w_series = (weekly_series or "KXGOLDW").strip().upper()
 
         cfg = self._resolve_credentials_and_settings()
+        eff_max_order_usd = (
+            round(float(max_order_usd_override), 2)
+            if (max_order_usd_override is not None and float(max_order_usd_override) > 0)
+            else cfg["max_order_usd"]
+        )
         series_list = [s for s in ([w_series, d_series] if tf == "weekly" else [d_series, w_series]) if s]
         seen_s = set()
         unique_series: List[str] = []
@@ -1256,37 +1341,42 @@ class KalshiTradingManager:
                     open_events_map[ev_tkr]["markets_count"] += 1
 
                 # 2) Fetch recent events (`GET /events?series_ticker=...&limit=25`) to match recent dates & titles
-                ev_res = self._cached_public_get(
-                    cache_key=f"events:{s_tkr}",
-                    endpoint_path="/events",
-                    params={"series_ticker": s_tkr, "limit": 25},
-                    force_refresh=force_refresh,
-                )
-                for ev in ev_res.get("events") or []:
-                    ev_tkr = str(ev.get("event_ticker") or "")
-                    if not ev_tkr:
-                        continue
-                    ny_d, ny_t = extract_ny_settlement_date_and_time(ev, event_ticker=ev_tkr)
-                    ev_info = {
-                        "event_ticker": ev_tkr,
-                        "series_ticker": s_tkr,
-                        "title": str(ev.get("title") or ev_tkr),
-                        "sub_title": str(ev.get("sub_title") or ""),
-                        "settlement_date": ny_d,
-                        "settlement_time_et": ny_t,
-                        "is_open": ev_tkr in open_events_map,
-                    }
-                    if ev_tkr in open_events_map:
-                        open_events_map[ev_tkr]["title"] = ev_info["title"]
-                        open_events_map[ev_tkr]["sub_title"] = ev_info["sub_title"]
+                try:
+                    ev_res = self._cached_public_get(
+                        cache_key=f"events:{s_tkr}",
+                        endpoint_path="/events",
+                        params={"series_ticker": s_tkr, "limit": 25},
+                        force_refresh=force_refresh,
+                    )
+                    for ev in ev_res.get("events") or []:
+                        ev_tkr = str(ev.get("event_ticker") or "")
+                        if not ev_tkr:
+                            continue
+                        ny_d, ny_t = extract_ny_settlement_date_and_time(ev, event_ticker=ev_tkr)
+                        ev_info = {
+                            "event_ticker": ev_tkr,
+                            "series_ticker": s_tkr,
+                            "title": str(ev.get("title") or ev_tkr),
+                            "sub_title": str(ev.get("sub_title") or ""),
+                            "settlement_date": ny_d,
+                            "settlement_time_et": ny_t,
+                            "is_open": ev_tkr in open_events_map,
+                        }
+                        if ev_tkr in open_events_map:
+                            open_events_map[ev_tkr]["title"] = ev_info["title"]
+                            open_events_map[ev_tkr]["sub_title"] = ev_info["sub_title"]
+                            if ny_d:
+                                open_events_map[ev_tkr]["settlement_date"] = ny_d
+                            if ny_t:
+                                open_events_map[ev_tkr]["settlement_time_et"] = ny_t
                         if ny_d:
-                            open_events_map[ev_tkr]["settlement_date"] = ny_d
-                        if ny_t:
-                            open_events_map[ev_tkr]["settlement_time_et"] = ny_t
-                    if ny_d:
-                        recent_events_by_date.setdefault(ny_d, []).append(ev_info)
+                            recent_events_by_date.setdefault(ny_d, []).append(ev_info)
+                except Exception as ev_exc:
+                    if not open_events_map:
+                        raise ev_exc
         except Exception as exc:
-            board_error = str(exc)
+            if not open_events_map:
+                board_error = str(exc)
 
         all_open_events = sorted(
             open_events_map.values(),
@@ -1460,6 +1550,27 @@ class KalshiTradingManager:
                     raw_norm_markets = [
                         self._normalize_market_dict(m, series_ticker=s_tkr) for m in embedded_mkts
                     ]
+                    if chosen_event_ticker in open_markets_by_event:
+                        open_by_tkr = {
+                            om["ticker"]: om for om in open_markets_by_event[chosen_event_ticker]
+                        }
+                        for nm_item in raw_norm_markets:
+                            om_match = open_by_tkr.get(nm_item["ticker"])
+                            if om_match is not None:
+                                for qk in (
+                                    "yes_bid_cents",
+                                    "yes_ask_cents",
+                                    "no_bid_cents",
+                                    "no_ask_cents",
+                                    "yes_mid_cents",
+                                    "last_price_cents",
+                                ):
+                                    cur_q = nm_item.get(qk)
+                                    alt_q = om_match.get(qk)
+                                    if (cur_q is None or cur_q <= 0.0 or cur_q >= 100.0) and (
+                                        alt_q is not None and 1.0 <= float(alt_q) <= 99.0
+                                    ):
+                                        nm_item[qk] = alt_q
                 elif chosen_event_ticker in open_markets_by_event:
                     raw_norm_markets = list(open_markets_by_event[chosen_event_ticker])
                 else:
@@ -1493,8 +1604,31 @@ class KalshiTradingManager:
                     "kalshi_url": f"https://kalshi.com/markets/{s_tkr.lower()}/{chosen_event_ticker.lower()}",
                 }
             except Exception as exc:
-                board_error = str(exc)
-                market_board_status = "offline"
+                fallback_open = open_markets_by_event.get(chosen_event_ticker) or []
+                if fallback_open:
+                    raw_norm_markets = list(fallback_open)
+                    oe_meta = open_events_map.get(chosen_event_ticker) or {}
+                    s_tkr = str(
+                        oe_meta.get("series_ticker")
+                        or (chosen_event_ticker.split("-", 1)[0] if "-" in chosen_event_ticker else "")
+                    )
+                    ny_d, ny_t = extract_ny_settlement_date_and_time({}, event_ticker=chosen_event_ticker)
+                    any_open = any(m["is_tradable"] for m in raw_norm_markets)
+                    active_event_meta = {
+                        "event_ticker": chosen_event_ticker,
+                        "series_ticker": s_tkr,
+                        "title": str(oe_meta.get("title") or chosen_event_ticker),
+                        "sub_title": str(oe_meta.get("sub_title") or ""),
+                        "settlement_date": oe_meta.get("settlement_date") or ny_d,
+                        "settlement_time_et": oe_meta.get("settlement_time_et") or ny_t,
+                        "is_open": any_open,
+                        "matched_target_date": matched_target_date_exact,
+                        "markets_count": len(raw_norm_markets),
+                        "kalshi_url": f"https://kalshi.com/markets/{s_tkr.lower()}/{chosen_event_ticker.lower()}",
+                    }
+                else:
+                    board_error = str(exc)
+                    market_board_status = "offline"
 
         # Compute implied live spot from chosen open event, OR from the nearest open event on Kalshi!
         implied_spot_price = self._estimate_implied_spot_from_markets(
@@ -1512,8 +1646,8 @@ class KalshiTradingManager:
                     break
 
         # Auto-reanchor `$P_0$` when appropriate:
-        #   - DAILY mode: if PENDING target has stale Excel sheet (>= 2 trading days behind) and no user override,
-        #     re-anchor `$P_0$` to `implied_spot_price` (`base_price_source = 'kalshi_implied_spot'`).
+        #   - DAILY mode: if PENDING target has stale Excel sheet (>= 2 trading days behind, or AutoPilot live pending day)
+        #     and no user override, re-anchor `$P_0$` to `implied_spot_price` (`base_price_source = 'kalshi_implied_spot'`).
         #   - WEEKLY mode: NEVER overwrite known `Week_Open_Price` (`base_price_source == 'week_open'`);
         #     only unstarted future `PENDING` weeks without `Week_Open_Price` re-anchor to `implied_spot_price`.
         reanchored_to_implied_spot = False
@@ -1524,7 +1658,10 @@ class KalshiTradingManager:
             and kalshi_targets.get("base_price_source") == "latest_settled_close"
             and kalshi_targets.get("actual_dir") == "PENDING"
         ):
-            if tf == "daily" and int(kalshi_targets.get("stale_trading_days_gap") or 0) >= 2:
+            if tf == "daily" and (
+                int(kalshi_targets.get("stale_trading_days_gap") or 0) >= 2
+                or (anchor_daily_pending_to_spot and kalshi_targets.get("actual_open_price") is None)
+            ):
                 kalshi_targets = recompute_targets_fn(implied_spot_price)
                 reanchored_to_implied_spot = True
             elif tf == "weekly" and kalshi_targets.get("actual_open_price") is None:
@@ -1626,7 +1763,7 @@ class KalshiTradingManager:
                 fair_prob=fair_yes_prob,
                 price_cents=m["yes_ask_cents"],
                 bankroll_usd=active_bankroll,
-                max_order_usd=cfg["max_order_usd"],
+                max_order_usd=eff_max_order_usd,
                 remaining_daily_exposure_usd=remaining_daily_exp,
                 is_maker=False,
                 sizing_multiplier=eff_mult,
@@ -1635,7 +1772,7 @@ class KalshiTradingManager:
                 fair_prob=fair_no_prob,
                 price_cents=m["no_ask_cents"],
                 bankroll_usd=active_bankroll,
-                max_order_usd=cfg["max_order_usd"],
+                max_order_usd=eff_max_order_usd,
                 remaining_daily_exposure_usd=remaining_daily_exp,
                 is_maker=False,
                 sizing_multiplier=eff_mult,
@@ -1682,13 +1819,25 @@ class KalshiTradingManager:
                 }
             )
 
+        min_edge_thresh = float(min_net_edge_cents or 0.0)
+        markets_for_barbell = (
+            [
+                m
+                for m in enriched_markets
+                if (m.get("signal_metrics", {}).get("net_edge_cents") is not None)
+                and float(m["signal_metrics"]["net_edge_cents"]) >= min_edge_thresh
+            ]
+            if min_edge_thresh > 0.0
+            else enriched_markets
+        )
+
         barbell_plan = self._select_barbell_pair(
-            markets=enriched_markets,
+            markets=markets_for_barbell,
             predicted_dir=predicted_dir,
             tp1_price=tp1_price,
             tp3_price=tp3_price,
             bankroll_usd=active_bankroll,
-            max_order_usd=cfg["max_order_usd"],
+            max_order_usd=eff_max_order_usd,
             remaining_daily_exposure_usd=remaining_daily_exp,
             consensus_sizing=eff_cs,
         )
@@ -1741,8 +1890,8 @@ class KalshiTradingManager:
             "sizing_context": {
                 "mode": "live" if is_live_mode else "dry_run",
                 "bankroll_usd": round(active_bankroll, 2),
-                "max_order_usd": cfg["max_order_usd"],
-                "effective_max_order_usd": round(cfg["max_order_usd"] * eff_mult, 2),
+                "max_order_usd": eff_max_order_usd,
+                "effective_max_order_usd": round(eff_max_order_usd * eff_mult, 2),
                 "sizing_multiplier": eff_mult,
                 "barbell_split_label": eff_split_lbl,
                 "max_daily_exposure_usd": cfg["max_daily_exposure_usd"],

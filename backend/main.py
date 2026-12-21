@@ -2029,6 +2029,26 @@ def create_app(data_dir: Optional[Path] = None) -> FastAPI:
         )
         return {"ok": True, **res}
 
+    @app.delete("/api/reports/daily/{report_id}")
+    def api_delete_daily_report(report_id: str) -> Dict[str, Any]:
+        try:
+            del_info = autopilot.delete_daily_report(report_id)
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=str(exc))
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc))
+        queried = autopilot.query_daily_reports()
+        return {
+            "ok": True,
+            **del_info,
+            "status": autopilot.get_status(),
+            **queried,
+            "message": (
+                f"رکورد {del_info['deleted_report_id']} حذف شد و قفل ضدتکرار "
+                f"({del_info['event_ticker']} · {del_info['target_date']}) آزاد گردید."
+            ),
+        }
+
     @app.post("/api/reports/reconcile")
     async def api_reconcile_daily_reports() -> Dict[str, Any]:
         rec = await asyncio.to_thread(autopilot.reconcile_open_positions)

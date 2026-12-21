@@ -48,7 +48,9 @@ STATUS_LABELS_FA: Dict[str, str] = {
     "TP_HIT": "نقدشده با حد سود (Auto-TP ✓)",
     "SETTLED_WIN": "تسویه‌شده ۱۷:۰۰ · برنده ✓",
     "SETTLED_LOSS": "تسویه‌شده ۱۷:۰۰ · بازنده ✕",
+    "WAITING_FOR_WINDOW": "در انتظار شروع پنجره ورود روز هدف (ET)",
     "WAITING_FOR_EDGE": "در حال رصد پولبک و Net Edge...",
+    "MARKET_DATA_UNAVAILABLE": "دیتای مظنه زنده کالشی موقتاً در دسترس نیست",
     "SKIPPED_LOW_CONSENSUS": "ردشده (توافق کمتر از حد نصاب)",
     "SKIPPED_NO_EDGE": "ردشده (عدم برتری خالص کافی تا پایان پنجره)",
 }
@@ -903,6 +905,71 @@ class AutoPilotScheduler:
             return False
 
     # ---- Step B: Discover Active Open Kalshi Event & Matched PENDING Dataset Target ----
+    def _compute_target_entry_window_et(
+        self,
+        *,
+        timeframe: str,
+        target_date: str,
+        cfg: Dict[str, Any],
+        settlement_date: Optional[str] = None,
+        prof: Optional[Dict[str, Any]] = None,
+        pq_path: Optional[Path] = None,
+    ) -> Tuple[datetime.datetime, datetime.datetime]:
+        """
+        Build full timezone-aware `America/New_York` entry window datetimes `(start_dt, cutoff_dt)`
+        anchored strictly on `target_date` for DAILY contracts (and `[week_start_date, settlement_date]`
+        for WEEKLY contracts) so T-1 evening sessions never evaluate as past T's 15:45 ET cutoff.
+        """
+        _, start_mins = _parse_hhmm_minutes(cfg["entry_window_start_et"], "start")
+        _, cutoff_mins = _parse_hhmm_minutes(cfg["entry_window_cutoff_et"], "cutoff")
+        sh, sm = divmod(start_mins, 60)
+        ch, cm = divmod(cutoff_mins, 60)
+
+        tf = "weekly" if str(timeframe or "daily").strip().lower() == "weekly" else "daily"
+        t_date = datetime.date.fromisoformat(str(target_date).strip())
+
+        if tf == "weekly":
+            start_d = t_date - datetime.timedelta(days=t_date.weekday())
+            end_d = t_date
+            if settlement_date:
+                try:
+                    end_d = datetime.date.fromisoformat(str(settlement_date).strip())
+                except ValueError:
+                    end_d = t_date
+            if prof is not None and pq_path is not None:
+                try:
+                    audit = self.engine.get_dataset_audit(prof["id"], pq_path)
+                    wk_row = next(
+                        (
+                            w
+                            for w in (audit.get("weekly_dates") or [])
+                            if str(w.get("date") or "") == str(target_date).strip()
+                        ),
+                        None,
+                    )
+                    if wk_row:
+                        ws_raw = str(wk_row.get("week_start_date") or "").strip()
+                        we_raw = str(wk_row.get("week_end_date") or "").strip()
+                        if ws_raw:
+                            start_d = datetime.date.fromisoformat(ws_raw)
+                        if not settlement_date and we_raw:
+                            end_d = datetime.date.fromisoformat(we_raw)
+                except Exception:
+                    pass
+            if start_d > end_d:
+                start_d = end_d
+        else:
+            start_d = t_date
+            end_d = t_date
+
+        target_window_start_dt = datetime.datetime(
+            start_d.year, start_d.month, start_d.day, sh, sm, 0, tzinfo=NY_TZ
+        )
+        target_window_cutoff_dt = datetime.datetime(
+            end_d.year, end_d.month, end_d.day, ch, cm, 0, tzinfo=NY_TZ
+        )
+        return target_window_start_dt, target_window_cutoff_dt
+
     def _discover_open_event_and_pending_target(
         self,
         *,
@@ -914,6 +981,7 @@ class AutoPilotScheduler:
         """
         Find the live open Kalshi event for `timeframe` (`KXGOLDD` for daily, `KXGOLDW` for weekly)
         and match it strictly to an unsettled `PENDING` row in the Parquet dataset.
+        Uses the shared `kalshi_manager` public cache (with automatic last-good board fallback on HTTP 429).
         Never runs on settled events or mismatched dates.
         Returns `(open_event_dict, matched_pending_target_date, skip_note)`.
         """
@@ -924,16 +992,22 @@ class AutoPilotScheduler:
 
         series_to_check = [w_series] if tf == "weekly" else [d_series, w_series]
         open_events_by_tkr: Dict[str, Dict[str, Any]] = {}
+        fetch_errors: List[str] = []
 
         for s_tkr in series_to_check:
             if not s_tkr:
                 continue
-            res = self.kalshi_manager._cached_public_get(
-                cache_key=f"mkts_open:{s_tkr}",
-                endpoint_path="/markets",
-                params={"series_ticker": s_tkr, "status": "open", "limit": 200},
-                force_refresh=True,
-            )
+            try:
+                res = self.kalshi_manager._cached_public_get(
+                    cache_key=f"mkts_open:{s_tkr}",
+                    endpoint_path="/markets",
+                    params={"series_ticker": s_tkr, "status": "open", "limit": 200},
+                    force_refresh=False,
+                )
+            except Exception as exc:
+                fetch_errors.append(f"{s_tkr}: {exc}")
+                continue
+
             for raw_m in res.get("markets") or []:
                 nm = self.kalshi_manager._normalize_market_dict(raw_m, series_ticker=s_tkr)
                 if not nm.get("is_tradable"):
@@ -971,6 +1045,12 @@ class AutoPilotScheduler:
                 pass
 
         if not open_events_by_tkr:
+            if fetch_errors:
+                return (
+                    None,
+                    None,
+                    f"MARKET_DATA_UNAVAILABLE: خطای موقت در دریافت تابلوی کالشی ({' | '.join(fetch_errors)})",
+                )
             return None, None, f"هیچ رویداد باز فعالی در کالشی برای افق {tf.upper()} یافت نشد."
 
         candidates = sorted(
@@ -1051,22 +1131,19 @@ class AutoPilotScheduler:
             now_iso = dt_now.isoformat()
             now_et_dt = dt_now.astimezone(NY_TZ)
             now_et_str = _format_et_str(dt_now)
-            now_hm = now_et_dt.strftime("%H:%M")
             now_mins = now_et_dt.hour * 60 + now_et_dt.minute
             today_et_date = now_et_dt.strftime("%Y-%m-%d")
 
             cfg = self.get_config()
             _, start_mins = _parse_hhmm_minutes(cfg["entry_window_start_et"], "start")
             _, cutoff_mins = _parse_hhmm_minutes(cfg["entry_window_cutoff_et"], "cutoff")
-            in_entry_window = start_mins <= now_mins <= cutoff_mins
-            past_cutoff = now_mins > cutoff_mins
+            clock_in_window = (now_et_dt.weekday() < 5) and (start_mins <= now_mins <= cutoff_mins)
 
             # Step A: Always monitor, mark-to-market, Auto-TP & settle open positions
             reconcile_summary = self.reconcile_open_positions(now_utc=dt_now)
 
-            # Finalize any stale WAITING_FOR_EDGE records if NY clock has passed cutoff
-            if past_cutoff:
-                self._finalize_expired_waiting_reports(dt_now)
+            # Finalize any WAITING_FOR_EDGE records whose target_date entry_window_cutoff_dt has truly passed
+            self._finalize_expired_waiting_reports(dt_now, cfg=cfg)
 
             is_manual_run_now = trigger_source == "RUN_NOW"
             should_evaluate_entries = bool(cfg["enabled"]) or is_manual_run_now
@@ -1078,7 +1155,7 @@ class AutoPilotScheduler:
                     "timestamp_utc": now_iso,
                     "timestamp_et": now_et_str,
                     "trigger_source": trigger_source,
-                    "in_entry_window": in_entry_window,
+                    "in_entry_window": clock_in_window,
                     "reconcile": reconcile_summary,
                     "entry_evaluated": False,
                     "reason": "اتوپایلوت خاموش است (فقط پایش و تسویه پوزیشن‌های باز انجام شد).",
@@ -1089,32 +1166,13 @@ class AutoPilotScheduler:
                 self._last_cycle_summary = summary
                 return summary
 
-            if not in_entry_window and not ignore_time_window:
-                window_msg = (
-                    f"خارج از پنجره ورود نیویورک ({now_hm} ET · پنجره مجاز: "
-                    f"{cfg['entry_window_start_et']} تا {cfg['entry_window_cutoff_et']} ET)."
-                )
-                summary = {
-                    "timestamp_utc": now_iso,
-                    "timestamp_et": now_et_str,
-                    "trigger_source": trigger_source,
-                    "in_entry_window": False,
-                    "reconcile": reconcile_summary,
-                    "entry_evaluated": False,
-                    "reason": window_msg,
-                    "timeframes": timeframe_outcomes,
-                }
-                self._last_check_utc = now_iso
-                self._last_check_et = now_et_str
-                self._last_cycle_summary = summary
-                return summary
-
             prof, pq_path = self._resolve_active_profile_and_parquet()
 
-            # Optional once-per-ET-day Read-Only Google Sheet sync
+            # Optional once-per-ET-day Read-Only Google Sheet sync (only during trading window or manual Run Now)
             if (
                 cfg["auto_sync_sheets"]
                 and self.sync_profile_fn is not None
+                and (ignore_time_window or clock_in_window)
                 and self._last_auto_sync_et_date != today_et_date
             ):
                 self._last_auto_sync_et_date = today_et_date
@@ -1139,6 +1197,9 @@ class AutoPilotScheduler:
             if cfg["weekly_enabled"]:
                 active_timeframes.append("weekly")
 
+            any_in_target_window = False
+            any_entry_evaluated = False
+
             for tf in active_timeframes:
                 try:
                     tf_res = self._evaluate_timeframe_entry(
@@ -1147,63 +1208,114 @@ class AutoPilotScheduler:
                         timeframe=tf,
                         cfg=cfg,
                         dt_now=dt_now,
-                        past_cutoff=past_cutoff,
+                        ignore_time_window=ignore_time_window,
                         reset_day_lock=reset_day_lock,
                         trigger_source=trigger_source,
                     )
                     timeframe_outcomes[tf] = tf_res
+                    act = str(tf_res.get("action") or "")
+                    if tf_res.get("in_target_window"):
+                        any_in_target_window = True
+                    if act not in ("WAITING_FOR_WINDOW", "PAST_ENTRY_CUTOFF"):
+                        any_entry_evaluated = True
                 except Exception as exc:
                     err_msg = f"خطا در بررسی افق {tf.upper()}: {exc}"
                     timeframe_outcomes[tf] = {"action": "ERROR", "message": err_msg}
                     self._push_event("ERROR", err_msg, now_utc=dt_now, timeframe=tf)
 
-            summary = {
+            summary: Dict[str, Any] = {
                 "timestamp_utc": now_iso,
                 "timestamp_et": now_et_str,
                 "trigger_source": trigger_source,
-                "in_entry_window": in_entry_window,
+                "in_entry_window": any_in_target_window if active_timeframes else clock_in_window,
                 "ignore_time_window": ignore_time_window,
                 "reconcile": reconcile_summary,
-                "entry_evaluated": True,
+                "entry_evaluated": any_entry_evaluated,
                 "timeframes": timeframe_outcomes,
             }
+            if not any_entry_evaluated and timeframe_outcomes:
+                first_msg = next(
+                    (str(v.get("message")) for v in timeframe_outcomes.values() if v.get("message")),
+                    None,
+                )
+                if first_msg:
+                    summary["reason"] = first_msg
+
             self._last_check_utc = now_iso
             self._last_check_et = now_et_str
             self._last_cycle_summary = summary
             return summary
 
-    def _finalize_expired_waiting_reports(self, dt_now: datetime.datetime) -> None:
-        now_iso = dt_now.isoformat()
-        now_et_str = _format_et_str(dt_now)
-        today_et = dt_now.astimezone(NY_TZ).strftime("%Y-%m-%d")
+    def _finalize_expired_waiting_reports(
+        self,
+        dt_now: datetime.datetime,
+        cfg: Optional[Dict[str, Any]] = None,
+    ) -> None:
         reports = self._load_reports()
+        if not any(r.get("status") == "WAITING_FOR_EDGE" for r in reports):
+            return
+
+        now_iso = dt_now.isoformat()
+        now_et_dt = dt_now.astimezone(NY_TZ)
+        now_et_str = _format_et_str(dt_now)
+        eff_cfg = cfg or self.get_config()
+
+        prof: Optional[Dict[str, Any]] = None
+        pq_path: Optional[Path] = None
+        try:
+            prof, pq_path = self._resolve_active_profile_and_parquet()
+        except Exception:
+            pass
+
         changed = False
         for rep in reports:
-            if rep.get("status") == "WAITING_FOR_EDGE":
-                rep_et_day = str(rep.get("created_at_et") or "")[:10]
-                if not rep_et_day or rep_et_day <= today_et:
-                    rep["status"] = "SKIPPED_NO_EDGE"
-                    rep["status_label_fa"] = STATUS_LABELS_FA["SKIPPED_NO_EDGE"]
-                    rep["is_locked_final"] = True
-                    rep["exit_reason_fa"] = (
-                        "زمان پنجره ورود به پایان رسید و هیچ استرایکی به حد نصاب برتری خالص (Min Net Edge) نرسید."
-                    )
-                    rep["updated_at_utc"] = now_iso
-                    rep["updated_at_et"] = now_et_str
-                    rep["closed_at_utc"] = now_iso
-                    rep["closed_at_et"] = now_et_str
-                    rep.setdefault("decision_log", []).append(
-                        f"[{now_et_str}] پایان پنجره ورود بدون شکار برتری خالص کافی ➔ وضعیت نهایی: SKIPPED_NO_EDGE."
-                    )
-                    changed = True
-                    self._push_event(
-                        "INFO",
-                        f"پایان پنجره ورود برای {rep.get('event_ticker')} بدون Net Edge کافی ➔ SKIPPED_NO_EDGE ثبت شد.",
-                        now_utc=dt_now,
-                        timeframe=rep.get("timeframe"),
-                        target_date=rep.get("target_date"),
-                        event_ticker=rep.get("event_ticker"),
-                    )
+            if rep.get("status") != "WAITING_FOR_EDGE":
+                continue
+            rep_tdate = str(rep.get("target_date") or "").strip()
+            if not rep_tdate:
+                continue
+            rep_tf = str(rep.get("timeframe") or "daily").strip().lower()
+            ev_sd, _ = extract_ny_settlement_date_and_time(
+                {}, event_ticker=str(rep.get("event_ticker") or "")
+            )
+            try:
+                _, target_cutoff_dt = self._compute_target_entry_window_et(
+                    timeframe=rep_tf,
+                    target_date=rep_tdate,
+                    cfg=eff_cfg,
+                    settlement_date=ev_sd,
+                    prof=prof,
+                    pq_path=pq_path,
+                )
+            except Exception:
+                continue
+
+            # Strictly finalize ONLY when NY timestamp has truly passed target_date's cutoff datetime
+            if now_et_dt > target_cutoff_dt:
+                rep["status"] = "SKIPPED_NO_EDGE"
+                rep["status_label_fa"] = STATUS_LABELS_FA["SKIPPED_NO_EDGE"]
+                rep["is_locked_final"] = True
+                rep["exit_reason_fa"] = (
+                    f"زمان پنجره ورود روز هدف {rep_tdate} ({_format_et_str(target_cutoff_dt)}) به پایان رسید "
+                    "و هیچ استرایکی به حد نصاب برتری خالص (Min Net Edge) نرسید."
+                )
+                rep["updated_at_utc"] = now_iso
+                rep["updated_at_et"] = now_et_str
+                rep["closed_at_utc"] = now_iso
+                rep["closed_at_et"] = now_et_str
+                rep.setdefault("decision_log", []).append(
+                    f"[{now_et_str}] پایان پنجره ورود ({_format_et_str(target_cutoff_dt)}) بدون شکار برتری خالص کافی "
+                    "➔ وضعیت نهایی: SKIPPED_NO_EDGE."
+                )
+                changed = True
+                self._push_event(
+                    "INFO",
+                    f"پایان پنجره ورود {rep_tdate} برای {rep.get('event_ticker')} بدون Net Edge کافی ➔ SKIPPED_NO_EDGE ثبت شد.",
+                    now_utc=dt_now,
+                    timeframe=rep.get("timeframe"),
+                    target_date=rep.get("target_date"),
+                    event_ticker=rep.get("event_ticker"),
+                )
         if changed:
             self._save_reports(reports)
 
@@ -1215,12 +1327,17 @@ class AutoPilotScheduler:
         timeframe: str,
         cfg: Dict[str, Any],
         dt_now: datetime.datetime,
-        past_cutoff: bool,
+        ignore_time_window: bool,
         reset_day_lock: bool,
         trigger_source: str,
     ) -> Dict[str, Any]:
         now_iso = dt_now.isoformat()
+        now_et_dt = dt_now.astimezone(NY_TZ)
         now_et_str = _format_et_str(dt_now)
+        now_mins = now_et_dt.hour * 60 + now_et_dt.minute
+        _, start_mins = _parse_hhmm_minutes(cfg["entry_window_start_et"], "start")
+        _, cutoff_mins = _parse_hhmm_minutes(cfg["entry_window_cutoff_et"], "cutoff")
+
         exec_mode = str(cfg["execution_mode"]).upper()
         kalshi_mode = "live" if exec_mode == "LIVE" else "dry_run"
 
@@ -1236,11 +1353,39 @@ class AutoPilotScheduler:
             now_utc=dt_now,
         )
         if not open_ev or not target_date:
+            if skip_note and skip_note.startswith("MARKET_DATA_UNAVAILABLE:"):
+                clean_err = skip_note.split("MARKET_DATA_UNAVAILABLE:", 1)[1].strip()
+                self._push_event("WARN", clean_err, now_utc=dt_now, timeframe=timeframe)
+                return {
+                    "action": "MARKET_DATA_UNAVAILABLE",
+                    "status": "MARKET_DATA_UNAVAILABLE",
+                    "active_ask_count": 0,
+                    "message": clean_err,
+                }
             return {"action": "NO_MATCHED_OPEN_EVENT", "message": skip_note or "رویداد باز منطبق یافت نشد."}
 
         event_ticker = str(open_ev["event_ticker"])
         series_ticker = str(open_ev["series_ticker"])
+        ev_settlement_date = str(open_ev.get("settlement_date") or "").strip() or None
         idem_key = f"{timeframe}:{target_date}:{event_ticker}:{exec_mode}"
+
+        target_window_start_dt, target_window_cutoff_dt = self._compute_target_entry_window_et(
+            timeframe=timeframe,
+            target_date=target_date,
+            cfg=cfg,
+            settlement_date=ev_settlement_date,
+            prof=prof,
+            pq_path=pq_path,
+        )
+        is_before_window = now_et_dt < target_window_start_dt
+        is_past_cutoff = now_et_dt > target_window_cutoff_dt
+        is_weekly_off_hours = (
+            timeframe == "weekly"
+            and not is_before_window
+            and not is_past_cutoff
+            and (now_et_dt.weekday() >= 5 or not (start_mins <= now_mins <= cutoff_mins))
+        )
+        in_target_window = (not is_before_window) and (not is_past_cutoff) and (not is_weekly_off_hours)
 
         reports = self._load_reports()
         existing_locked = next(
@@ -1257,6 +1402,7 @@ class AutoPilotScheduler:
         if existing_locked is not None and not reset_day_lock:
             return {
                 "action": "IDEMPOTENT_SKIP",
+                "in_target_window": in_target_window,
                 "idempotency_key": idem_key,
                 "existing_report_id": existing_locked.get("report_id"),
                 "existing_status": existing_locked.get("status"),
@@ -1267,6 +1413,37 @@ class AutoPilotScheduler:
                     f"{existing_locked.get('status_label_fa') or existing_locked.get('status')}."
                 ),
             }
+
+        if not ignore_time_window:
+            if is_before_window or is_weekly_off_hours:
+                wait_win_msg = (
+                    f"در انتظار شروع پنجره ورود روز هدف {target_date} برای {event_ticker} "
+                    f"(اکنون: {now_et_str} · شروع پنجره: {_format_et_str(target_window_start_dt)})."
+                )
+                return {
+                    "action": "WAITING_FOR_WINDOW",
+                    "status": "WAITING_FOR_WINDOW",
+                    "in_target_window": False,
+                    "target_date": target_date,
+                    "event_ticker": event_ticker,
+                    "window_start_et": _format_et_str(target_window_start_dt),
+                    "window_cutoff_et": _format_et_str(target_window_cutoff_dt),
+                    "message": wait_win_msg,
+                }
+            if is_past_cutoff:
+                past_msg = (
+                    f"پنجره ورود روز هدف {target_date} برای {event_ticker} به پایان رسیده است "
+                    f"(پایان پنجره: {_format_et_str(target_window_cutoff_dt)})."
+                )
+                return {
+                    "action": "PAST_ENTRY_CUTOFF",
+                    "status": "PAST_ENTRY_CUTOFF",
+                    "in_target_window": False,
+                    "target_date": target_date,
+                    "event_ticker": event_ticker,
+                    "window_cutoff_et": _format_et_str(target_window_cutoff_dt),
+                    "message": past_msg,
+                }
 
         if existing_locked is not None and reset_day_lock:
             existing_locked["idempotency_key"] = f"{idem_key}:reset-{uuid.uuid4().hex[:6]}"
@@ -1295,13 +1472,8 @@ class AutoPilotScheduler:
         ord_m = str(target_chain.get("order_mode") or "priority")
         cs_enabled = bool(cfg["consensus_sizing_enabled"])
 
-        # Pre-estimate live implied spot from the open Kalshi event for DAILY mode `$P_0$`
-        live_spot_est = self.kalshi_manager._estimate_implied_spot_from_markets(
-            open_ev.get("markets") or []
-        )
-
         # Run strict Walk-Forward (`include_today=False` -> `Date < Target` / `Week_End_Date < Target`)
-        initial_auto = self.smart_engine.run_auto_for_target(
+        auto_res = self.smart_engine.run_auto_for_target(
             profile_id=prof["id"],
             parquet_path=pq_path,
             conn=None,
@@ -1313,42 +1485,10 @@ class AutoPilotScheduler:
             include_today=False,
             order_mode=ord_m,
             timeframe=timeframe,
-            live_implied_spot=live_spot_est,
             reference_chains=chains_state["chains"],
             ensemble_id=ens_id,
             consensus_sizing_enabled=cs_enabled,
         )
-
-        # Daily P0 rule: anchor daily PENDING target to live Kalshi implied_spot_price when available
-        init_kt = initial_auto["kalshi_targets"]
-        use_live_daily_p0 = (
-            timeframe == "daily"
-            and init_kt.get("actual_open_price") is None
-            and live_spot_est is not None
-            and live_spot_est > 0
-        )
-        if use_live_daily_p0 and init_kt.get("base_price_source") != "kalshi_implied_spot":
-            auto_res = self.smart_engine.run_auto_for_target(
-                profile_id=prof["id"],
-                parquet_path=pq_path,
-                conn=None,
-                tbl="",
-                target_date=target_date,
-                chain_steps=steps,
-                min_samples=min_s,
-                max_cap=max_c,
-                include_today=False,
-                order_mode=ord_m,
-                custom_base_price=live_spot_est,
-                timeframe=timeframe,
-                live_implied_spot=live_spot_est,
-                reference_chains=chains_state["chains"],
-                ensemble_id=ens_id,
-                consensus_sizing_enabled=cs_enabled,
-            )
-            auto_res["kalshi_targets"]["base_price_source"] = "kalshi_implied_spot"
-        else:
-            auto_res = initial_auto
 
         kalshi_targets = auto_res["kalshi_targets"]
         consensus_sizing = auto_res["consensus_sizing"]
@@ -1386,6 +1526,11 @@ class AutoPilotScheduler:
             except Exception:
                 live_bal = None
 
+        min_edge_c = float(cfg["min_net_edge_cents"])
+        k_st = self.kalshi_manager.get_public_status()
+        eff_max_budget = min(float(cfg["max_budget_usd"]), float(k_st["max_order_usd"]))
+
+        # Use the exact shared Kalshi board engine & cache (`force_refresh=False` + HTTP 429 cache fallback)
         board = self.kalshi_manager.fetch_and_match_markets(
             target_date=target_date,
             kalshi_targets=kalshi_targets,
@@ -1394,17 +1539,53 @@ class AutoPilotScheduler:
             selected_event_ticker=event_ticker,
             execution_mode=kalshi_mode,
             live_balance_usd=live_bal,
-            force_refresh=True,
+            force_refresh=False,
             timeframe=timeframe,
-            recompute_targets_fn=_recompute_targets if not use_live_daily_p0 else None,
+            recompute_targets_fn=_recompute_targets,
             now_utc=dt_now,
             consensus_sizing=consensus_sizing,
             consensus_sizing_enabled=cs_enabled,
+            max_order_usd_override=eff_max_budget,
+            min_net_edge_cents=min_edge_c,
+            anchor_daily_pending_to_spot=True,
         )
         if board.get("updated_kalshi_targets"):
             kalshi_targets = board["updated_kalshi_targets"]
 
         eff_cs = board.get("consensus_sizing") or consensus_sizing
+
+        # ---- Guard 0: HTTP 429 / Network / 0 Active Ask Quotes -> MARKET_DATA_UNAVAILABLE (NEVER lock day!) ----
+        tradable_markets = [m for m in (board.get("markets") or []) if m.get("is_tradable")]
+        active_ask_markets = [
+            m
+            for m in tradable_markets
+            if m.get("signal_metrics", {}).get("valid_price")
+            and (m.get("signal_metrics", {}).get("price_cents") or 0.0) > 0.0
+        ]
+        if board.get("market_board_status") == "offline" or len(active_ask_markets) == 0:
+            err_hint = f" · {board['board_error']}" if board.get("board_error") else ""
+            unavail_msg = (
+                f"دیتای مظنه فعال کالشی برای {event_ticker} ({target_date}) موقتاً در دسترس نیست "
+                f"(تعداد استرایک دارای مظنه Ask > 0: ۰{err_hint}) — وضعیت روز قفل نشد تا در تیک بعدی مجدداً بررسی شود."
+            )
+            self._push_event(
+                "WARN",
+                unavail_msg,
+                now_utc=dt_now,
+                timeframe=timeframe,
+                target_date=target_date,
+                event_ticker=event_ticker,
+            )
+            return {
+                "action": "MARKET_DATA_UNAVAILABLE",
+                "status": "MARKET_DATA_UNAVAILABLE",
+                "in_target_window": in_target_window,
+                "target_date": target_date,
+                "event_ticker": event_ticker,
+                "active_ask_count": 0,
+                "board_error": board.get("board_error"),
+                "message": unavail_msg,
+            }
 
         # Base report skeleton with full empirical signal & target snapshot
         waiting_existing = next(
@@ -1504,61 +1685,34 @@ class AutoPilotScheduler:
             )
             return {
                 "action": "SKIPPED_LOW_CONSENSUS",
+                "in_target_window": in_target_window,
                 "report_id": report_id,
                 "target_date": target_date,
                 "event_ticker": event_ticker,
                 "message": reason,
             }
 
-        # ---- Gate 2: Minimum Fee-Adjusted Net Edge Check on Live Kalshi Board ----
-        min_edge_c = float(cfg["min_net_edge_cents"])
-        k_st = self.kalshi_manager.get_public_status()
-        eff_max_budget = min(float(cfg["max_budget_usd"]), float(k_st["max_order_usd"]))
-        sizing_ctx = board.get("sizing_context") or {}
-        bankroll_usd = float(sizing_ctx.get("bankroll_usd") or k_st["paper_available_usd"] or 1000.0)
-        rem_daily_usd = float(sizing_ctx.get("remaining_daily_exposure_usd") or k_st["max_daily_exposure_usd"] or 200.0)
-
-        tradable_markets = [m for m in (board.get("markets") or []) if m.get("is_tradable")]
+        # ---- Gate 2: Minimum Fee-Adjusted Net Edge Check on Shared Live Kalshi Board ----
+        valid_priced = [
+            m for m in active_ask_markets if m.get("signal_metrics", {}).get("net_edge_cents") is not None
+        ]
         best_cand_snap: Optional[Dict[str, Any]] = None
-        if tradable_markets:
-            valid_priced = [
-                m for m in tradable_markets if m.get("signal_metrics", {}).get("net_edge_cents") is not None
-            ]
-            if valid_priced:
-                best_m = max(valid_priced, key=lambda m: float(m["signal_metrics"]["net_edge_cents"]))
-                sm = best_m["signal_metrics"]
-                best_cand_snap = {
-                    "ticker": best_m["ticker"],
-                    "strike_display": best_m["strike_display"],
-                    "side": recommended_side,
-                    "ask_cents": sm.get("price_cents"),
-                    "fair_cents": best_m["fair_no_cents"] if recommended_side == "NO" else best_m["fair_yes_cents"],
-                    "net_edge_cents": _clean_num(sm.get("net_edge_cents"), 0.0, 2),
-                    "win_twins": best_m["no_win_count"] if recommended_side == "NO" else best_m["yes_win_count"],
-                    "total_twins": best_m["total_twins"],
-                }
+        if valid_priced:
+            best_m = max(valid_priced, key=lambda m: float(m["signal_metrics"]["net_edge_cents"]))
+            sm = best_m["signal_metrics"]
+            best_cand_snap = {
+                "ticker": best_m["ticker"],
+                "strike_display": best_m["strike_display"],
+                "side": recommended_side,
+                "ask_cents": sm.get("price_cents"),
+                "fair_cents": best_m["fair_no_cents"] if recommended_side == "NO" else best_m["fair_yes_cents"],
+                "net_edge_cents": _clean_num(sm.get("net_edge_cents"), 0.0, 2),
+                "win_twins": best_m["no_win_count"] if recommended_side == "NO" else best_m["yes_win_count"],
+                "total_twins": best_m["total_twins"],
+            }
         base_report["best_candidate_snapshot"] = best_cand_snap
 
-        qualifying_markets = [
-            m
-            for m in tradable_markets
-            if (m.get("signal_metrics", {}).get("net_edge_cents") is not None)
-            and float(m["signal_metrics"]["net_edge_cents"]) >= min_edge_c
-        ]
-
-        tp1_px = (kalshi_targets.get("tp1") or {}).get("price")
-        tp3_px = (kalshi_targets.get("tp3") or {}).get("price")
-        barbell_plan = KalshiTradingManager._select_barbell_pair(
-            markets=qualifying_markets,
-            predicted_dir=predicted_dir,
-            tp1_price=tp1_px,
-            tp3_price=tp3_px,
-            bankroll_usd=bankroll_usd,
-            max_order_usd=eff_max_budget,
-            remaining_daily_exposure_usd=rem_daily_usd,
-            consensus_sizing=eff_cs,
-        )
-
+        barbell_plan = board.get("barbell_recommendation") or {}
         selected_plan_legs = [
             lg
             for lg in [barbell_plan.get("safe_anchor"), barbell_plan.get("sniper_leg")]
@@ -1573,11 +1727,13 @@ class AutoPilotScheduler:
                 if best_cand_snap
                 else "بدون مظنه Ask فعال"
             )
-            if past_cutoff:
+            cutoff_et_lbl = _format_et_str(target_window_cutoff_dt)
+            # Only finalize SKIPPED_NO_EDGE when truly `now_et > target_window_cutoff_dt` AND NOT manual Run-Now (`ignore_time_window=True`)
+            if is_past_cutoff and not ignore_time_window:
                 status_no_edge = "SKIPPED_NO_EDGE"
                 locked_flag = True
                 reason = (
-                    f"پایان پنجره ورود ({cfg['entry_window_cutoff_et']} ET) بدون یافتن استرایک با "
+                    f"پایان پنجره ورود ({cutoff_et_lbl}) بدون یافتن استرایک با "
                     f"Net Edge ≥ {min_edge_c:.1f}¢ (بهترین برتری موجود: {best_edge_txt})."
                 )
                 base_report["closed_at_utc"] = now_iso
@@ -1586,7 +1742,7 @@ class AutoPilotScheduler:
                 status_no_edge = "WAITING_FOR_EDGE"
                 locked_flag = False
                 reason = (
-                    f"در حال رصد تابلوی زنده تا ساعت {cfg['entry_window_cutoff_et']} ET برای شکار "
+                    f"در حال رصد تابلوی زنده تا پایان پنجره ورود ({cutoff_et_lbl}) برای شکار "
                     f"Net Edge ≥ {min_edge_c:.1f}¢ (بهترین برتری فعلی: {best_edge_txt})."
                 )
 
@@ -1606,6 +1762,7 @@ class AutoPilotScheduler:
             )
             return {
                 "action": status_no_edge,
+                "in_target_window": in_target_window,
                 "report_id": report_id,
                 "target_date": target_date,
                 "event_ticker": event_ticker,
@@ -2006,7 +2163,7 @@ class AutoPilotScheduler:
         cfg = self.get_config()
         _, start_mins = _parse_hhmm_minutes(cfg["entry_window_start_et"], "start")
         _, cutoff_mins = _parse_hhmm_minutes(cfg["entry_window_cutoff_et"], "cutoff")
-        in_window = start_mins <= now_mins <= cutoff_mins
+        in_window = (ny_now.weekday() < 5) and (start_mins <= now_mins <= cutoff_mins)
 
         reports = self._load_reports()
         open_positions_count = sum(1 for r in reports if r.get("status") == "OPEN")
@@ -2058,6 +2215,77 @@ class AutoPilotScheduler:
             "last_cycle_summary": self._last_cycle_summary,
             "recent_events": list(self._recent_events[:25]),
         }
+
+    def delete_daily_report(self, report_id: str) -> Dict[str, Any]:
+        """
+        Delete a `SKIPPED_*` / `WAITING_*` report or a `DRY_RUN` test report and release its
+        anti-duplicate `idempotency_key` lock (plus linked Dry-Run paper orders).
+        Executed real-money `LIVE` records remain immutable for financial audit integrity (raises ValueError).
+        """
+        rid = str(report_id or "").strip()
+        if not rid:
+            raise KeyError("شناسه رکورد گزارش الزامی است.")
+
+        with self._file_lock:
+            reports = self._load_reports()
+            idx = next((i for i, r in enumerate(reports) if str(r.get("report_id") or "") == rid), None)
+            if idx is None:
+                raise KeyError(f"رکورد گزارش '{rid}' در دفتر گزارش روزانه یافت نشد.")
+
+            target = reports[idx]
+            status = str(target.get("status") or "").strip().upper()
+            exec_mode = str(target.get("execution_mode") or "DRY_RUN").strip().upper()
+
+            is_skipped_or_waiting = (
+                status.startswith("SKIPPED_")
+                or status.startswith("WAITING_")
+                or status == "MARKET_DATA_UNAVAILABLE"
+            )
+            is_dry_run = exec_mode == "DRY_RUN"
+
+            if not (is_skipped_or_waiting or is_dry_run):
+                raise ValueError(
+                    "رکوردهای اجراشده در حالت واقعی (LIVE) برای حفظ حسابرسی مالی غیرقابل حذف هستند."
+                )
+
+            removed_paper_cnt = 0
+            if is_dry_run:
+                paper_oids = {
+                    str(lg.get("order_id") or "")
+                    for lg in (target.get("legs") or [])
+                    if str(lg.get("order_id") or "").startswith("paper-")
+                }
+                if paper_oids:
+                    paper_trades = self.kalshi_manager._load_paper_trades()
+                    kept_trades = [
+                        t for t in paper_trades if str(t.get("order_id") or "") not in paper_oids
+                    ]
+                    removed_paper_cnt = len(paper_trades) - len(kept_trades)
+                    if removed_paper_cnt > 0:
+                        self.kalshi_manager._save_paper_trades(kept_trades)
+
+            reports.pop(idx)
+            self._save_reports(reports)
+
+            self._push_event(
+                "INFO",
+                f"رکورد گزارش {rid} ({target.get('event_ticker')} · {target.get('target_date')} · "
+                f"{exec_mode}/{status}) حذف شد و قفل ضدتکرار آزاد گردید.",
+                timeframe=target.get("timeframe"),
+                target_date=target.get("target_date"),
+                event_ticker=target.get("event_ticker"),
+            )
+
+            return {
+                "deleted_report_id": rid,
+                "released_idempotency_key": target.get("idempotency_key"),
+                "timeframe": target.get("timeframe"),
+                "target_date": target.get("target_date"),
+                "event_ticker": target.get("event_ticker"),
+                "execution_mode": exec_mode,
+                "previous_status": status,
+                "removed_paper_orders_count": removed_paper_cnt,
+            }
 
     def query_daily_reports(
         self,

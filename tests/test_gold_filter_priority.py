@@ -3742,7 +3742,12 @@ def test_autopilot_safety_gates_skipped_low_consensus_and_waiting_to_skipped_no_
         assert res_low_again["cycle"]["timeframes"]["daily"]["action"] == "IDEMPOTENT_SKIP"
 
         # Gate 2: WAITING_FOR_EDGE before cutoff -> SKIPPED_NO_EDGE after cutoff
-        dt_edge = next(d for d in pending_days if d != dt_low)
+        dt_edge = (
+            "2026-12-21"
+            if ("2026-12-21" in pending_days and dt_low != "2026-12-21")
+            else next(d for d in pending_days if d != dt_low)
+        )
+        dt_edge_d = _dt.date.fromisoformat(dt_edge)
         edge_auto = c.post(
             "/api/auto/run",
             json={"timeframe": "daily", "target_date": dt_edge, "chain_id": "ens_ref3_aligned"},
@@ -3771,8 +3776,10 @@ def test_autopilot_safety_gates_skipped_low_consensus_and_waiting_to_skipped_no_
             },
         )
 
-        # 10:15 ET (inside entry window, before cutoff) -> WAITING_FOR_EDGE (unlocked)
-        morning_utc = _dt.datetime(2026, 12, 21, 10, 15, tzinfo=ny).astimezone(_dt.timezone.utc)
+        # 10:15 ET on dt_edge (inside entry window, before cutoff) -> WAITING_FOR_EDGE (unlocked)
+        morning_utc = _dt.datetime(
+            dt_edge_d.year, dt_edge_d.month, dt_edge_d.day, 10, 15, tzinfo=ny
+        ).astimezone(_dt.timezone.utc)
         cyc_wait = app.state.autopilot.run_once_sync(now_utc=morning_utc)
         assert cyc_wait["timeframes"]["daily"]["action"] == "WAITING_FOR_EDGE"
         rep_wait = next(
@@ -3782,8 +3789,10 @@ def test_autopilot_safety_gates_skipped_low_consensus_and_waiting_to_skipped_no_
         assert rep_wait["is_locked_final"] is False
         assert rep_wait["best_candidate_snapshot"] is not None
 
-        # 16:05 ET (after 15:45 ET cutoff) -> transitions to locked SKIPPED_NO_EDGE
-        after_cutoff_utc = _dt.datetime(2026, 12, 21, 16, 5, tzinfo=ny).astimezone(_dt.timezone.utc)
+        # 16:05 ET on dt_edge (after 15:45 ET cutoff) -> transitions to locked SKIPPED_NO_EDGE
+        after_cutoff_utc = _dt.datetime(
+            dt_edge_d.year, dt_edge_d.month, dt_edge_d.day, 16, 5, tzinfo=ny
+        ).astimezone(_dt.timezone.utc)
         app.state.autopilot.run_once_sync(now_utc=after_cutoff_utc)
         rep_final = next(
             r for r in c.get("/api/reports/daily").json()["reports"] if r["event_ticker"] == "KXGOLDD-NOEDGE"
@@ -4000,5 +4009,452 @@ def test_autopilot_and_reports_xlsx_export_safe_json_and_app_password_401(
             )
             assert authed.status_code == 200, f"Expected 200 with Bearer on {method} {path}"
             assert secret_pw.encode() not in authed.content
+
+
+def test_autopilot_t_minus_1_sunday_evening_date_aware_window_never_locks_tomorrow(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """
+    AutoPilot Edge Test A (`T-1 18:55 ET` on contract settling `T = 2026-12-21`):
+    - Scheduled tick (`ignore_time_window=False`) at Sunday `2026-12-20 18:55 EST` reports
+      `WAITING_FOR_WINDOW` and NEVER creates/locks `SKIPPED_NO_EDGE` for Monday `2026-12-21`.
+    - Manual `⚡ اجرای فوری بررسی الان` (`ignore_time_window=True`) at Sunday `2026-12-20 18:55 EST`
+      with insufficient net edge records temporary unlocked `WAITING_FOR_EDGE` (NOT `SKIPPED_NO_EDGE`),
+      while anchoring `$P_0$` to live Kalshi `implied_spot_price`.
+    - Subsequent Sunday evening scheduled ticks keep `WAITING_FOR_EDGE` unlocked so Monday morning's
+      `08:35..15:45 ET` entry window stays open, and only finalizes `SKIPPED_NO_EDGE` after
+      `2026-12-21 15:45 ET`.
+    """
+    import datetime as _dt
+    from zoneinfo import ZoneInfo as _ZI
+
+    ny = _ZI("America/New_York")
+    app = create_app(data_dir=tmp_path / "ap_t_minus_1")
+    with TestClient(app) as c:
+        target_monday = "2026-12-21"
+        assert target_monday in _get_pending_daily_dates(c)
+
+        live_spot_p0 = 4335.50
+        auto_live = c.post(
+            "/api/auto/run",
+            json={
+                "timeframe": "daily",
+                "target_date": target_monday,
+                "chain_id": "ens_ref3_aligned",
+                "custom_base_price": live_spot_p0,
+            },
+        ).json()
+        _install_mutable_autopilot_kalshi_board(
+            monkeypatch,
+            app,
+            series_ticker="KXGOLDD",
+            event_ticker="KXGOLDD-26DEC2117",
+            settlement_date=target_monday,
+            p0=live_spot_p0,
+            tp1_price=auto_live["kalshi_targets"]["tp1"]["price"],
+            tp3_price=auto_live["kalshi_targets"]["tp3"]["price"],
+            predicted_dir=auto_live["predicted_dir"],
+            tight_no_edge=False,
+        )
+        # Keep realistic two-sided quotes around live_spot_p0 (so implied_spot_price ~= 4335.50)
+        # while raising min_net_edge_cents=90.0 so net edge is insufficient.
+        c.post(
+            "/api/autopilot/config",
+            json={
+                "enabled": True,
+                "execution_mode": "DRY_RUN",
+                "daily_enabled": True,
+                "weekly_enabled": False,
+                "daily_chain_id": "ens_ref3_aligned",
+                "entry_window_start_et": "08:35",
+                "entry_window_cutoff_et": "15:45",
+                "min_consensus_level": "ANY",
+                "min_net_edge_cents": 90.0,
+                "auto_sync_sheets": False,
+            },
+        )
+
+        # 1) Normal scheduler tick on Sunday 2026-12-20 18:55 EST (ignore_time_window=False)
+        sunday_1855_utc = _dt.datetime(2026, 12, 20, 18, 55, tzinfo=ny).astimezone(_dt.timezone.utc)
+        cyc_sched_sun = app.state.autopilot.run_once_sync(
+            ignore_time_window=False,
+            now_utc=sunday_1855_utc,
+            trigger_source="SCHEDULER",
+        )
+        d_sun = cyc_sched_sun["timeframes"]["daily"]
+        assert d_sun["action"] == "WAITING_FOR_WINDOW"
+        assert d_sun["target_date"] == target_monday
+        assert len(c.get("/api/reports/daily").json()["reports"]) == 0
+
+        # 2) Manual Run-Now button click on Sunday 2026-12-20 18:55 EST (ignore_time_window=True)
+        cyc_manual_sun = app.state.autopilot.run_once_sync(
+            ignore_time_window=True,
+            now_utc=sunday_1855_utc,
+            trigger_source="RUN_NOW",
+        )
+        d_man = cyc_manual_sun["timeframes"]["daily"]
+        assert d_man["action"] == "WAITING_FOR_EDGE"
+        reps_after_man = c.get("/api/reports/daily").json()["reports"]
+        assert len(reps_after_man) == 1
+        rep_sun = reps_after_man[0]
+        assert rep_sun["status"] == "WAITING_FOR_EDGE"
+        assert rep_sun["is_locked_final"] is False
+        assert rep_sun["base_price_source"] == "kalshi_implied_spot"
+        assert rep_sun["base_price"] == pytest.approx(live_spot_p0, abs=5.0)
+        assert rep_sun["implied_spot_price"] == pytest.approx(live_spot_p0, abs=5.0)
+
+        # 3) Next scheduler tick 1 minute later on Sunday 2026-12-20 18:56 EST MUST NOT finalize it!
+        sunday_1856_utc = _dt.datetime(2026, 12, 20, 18, 56, tzinfo=ny).astimezone(_dt.timezone.utc)
+        cyc_sched_sun2 = app.state.autopilot.run_once_sync(
+            ignore_time_window=False,
+            now_utc=sunday_1856_utc,
+            trigger_source="SCHEDULER",
+        )
+        assert cyc_sched_sun2["timeframes"]["daily"]["action"] == "WAITING_FOR_WINDOW"
+        rep_still_open = c.get("/api/reports/daily").json()["reports"][0]
+        assert rep_still_open["status"] == "WAITING_FOR_EDGE"
+        assert rep_still_open["is_locked_final"] is False
+
+        # 4) Monday morning 2026-12-21 09:15 EST inside entry window: when edge becomes sufficient, enters OPEN!
+        c.post("/api/autopilot/config", json={"min_net_edge_cents": 1.0})
+        monday_0915_utc = _dt.datetime(2026, 12, 21, 9, 15, tzinfo=ny).astimezone(_dt.timezone.utc)
+        cyc_mon = app.state.autopilot.run_once_sync(
+            ignore_time_window=False,
+            now_utc=monday_0915_utc,
+            trigger_source="SCHEDULER",
+        )
+        assert cyc_mon["timeframes"]["daily"]["action"] == "ORDER_PLACED"
+        rep_mon = c.get("/api/reports/daily").json()["reports"][0]
+        assert rep_mon["report_id"] == rep_sun["report_id"]
+        assert rep_mon["status"] == "OPEN"
+        assert rep_mon["is_locked_final"] is True
+
+
+def test_autopilot_zero_active_ask_quotes_and_http_429_cache_fallback_never_locks_day(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """
+    AutoPilot Edge Test B (`0 active Ask quotes` & `HTTP 429` resiliency):
+    - Cold-cache `HTTP 429` or `0` active Ask quotes (`yes_ask=0/None`, `no_ask=0/None`) returns
+      `MARKET_DATA_UNAVAILABLE` and NEVER locks the day as `SKIPPED_NO_EDGE`.
+    - Supports legacy/alternate `yes_ask` / `no_ask` price fields and automatically falls back to the
+      last valid cached Kalshi board when a subsequent request hits `HTTP 429`.
+    """
+    import datetime as _dt
+    from zoneinfo import ZoneInfo as _ZI
+
+    ny = _ZI("America/New_York")
+    app = create_app(data_dir=tmp_path / "ap_429_guard")
+    km = app.state.kalshi_manager
+
+    with TestClient(app) as c:
+        target_dt = "2026-12-21"
+        c.post(
+            "/api/autopilot/config",
+            json={
+                "enabled": True,
+                "execution_mode": "DRY_RUN",
+                "daily_enabled": True,
+                "daily_chain_id": "ens_ref3_aligned",
+                "min_consensus_level": "ANY",
+                "min_net_edge_cents": 1.0,
+                "auto_sync_sheets": False,
+            },
+        )
+
+        # Case 1: Cold-cache HTTP 429 -> MARKET_DATA_UNAVAILABLE, zero locked reports
+        def _raise_429(*_args, **_kwargs):
+            raise RuntimeError("Kalshi API (429): Too Many Requests")
+
+        monkeypatch.setattr(km, "_request_kalshi", _raise_429)
+        monday_1100_utc = _dt.datetime(2026, 12, 21, 11, 0, tzinfo=ny).astimezone(_dt.timezone.utc)
+        cyc_429_cold = app.state.autopilot.run_once_sync(
+            ignore_time_window=False,
+            now_utc=monday_1100_utc,
+            trigger_source="SCHEDULER",
+        )
+        assert cyc_429_cold["timeframes"]["daily"]["action"] == "MARKET_DATA_UNAVAILABLE"
+        assert len(c.get("/api/reports/daily").json()["reports"]) == 0
+
+        # Case 2: Open event exists, but orderbook has 0 active Ask quotes (all 0 / None) -> MARKET_DATA_UNAVAILABLE
+        close_iso = "2026-12-21T22:00:00Z"
+        zero_ask_mkts = [
+            {
+                "ticker": "KXGOLDD-26DEC2117-T4320.00",
+                "event_ticker": "KXGOLDD-26DEC2117",
+                "status": "open",
+                "strike_type": "greater",
+                "floor_strike": 4320.00,
+                "close_time": close_iso,
+                "yes_ask": 0,
+                "no_ask": 0,
+                "yes_bid": 0,
+                "no_bid": 0,
+            },
+            {
+                "ticker": "KXGOLDD-26DEC2117-T4350.00",
+                "event_ticker": "KXGOLDD-26DEC2117",
+                "status": "open",
+                "strike_type": "greater",
+                "floor_strike": 4350.00,
+                "close_time": close_iso,
+                "yes_ask_dollars": None,
+                "no_ask_dollars": None,
+            },
+        ]
+
+        def _req_zero_asks(method, endpoint_path, params=None, **_kwargs):
+            if endpoint_path == "/markets":
+                if (params or {}).get("series_ticker") == "KXGOLDD":
+                    return {"markets": list(zero_ask_mkts)}
+                return {"markets": []}
+            if endpoint_path == "/events":
+                return {
+                    "events": [
+                        {
+                            "event_ticker": "KXGOLDD-26DEC2117",
+                            "series_ticker": "KXGOLDD",
+                            "strike_date": close_iso,
+                        }
+                    ]
+                }
+            if endpoint_path == "/events/KXGOLDD-26DEC2117":
+                return {
+                    "event": {
+                        "event_ticker": "KXGOLDD-26DEC2117",
+                        "series_ticker": "KXGOLDD",
+                        "strike_date": close_iso,
+                    },
+                    "markets": list(zero_ask_mkts),
+                }
+            return {}
+
+        monkeypatch.setattr(km, "_request_kalshi", _req_zero_asks)
+        # Even after 15:45 ET cutoff, 0 active Ask quotes MUST return MARKET_DATA_UNAVAILABLE and NEVER lock SKIPPED_NO_EDGE!
+        monday_1610_utc = _dt.datetime(2026, 12, 21, 16, 10, tzinfo=ny).astimezone(_dt.timezone.utc)
+        cyc_zero_asks = app.state.autopilot.run_once_sync(
+            ignore_time_window=True,
+            now_utc=monday_1610_utc,
+            trigger_source="RUN_NOW",
+        )
+        assert cyc_zero_asks["timeframes"]["daily"]["action"] == "MARKET_DATA_UNAVAILABLE"
+        assert cyc_zero_asks["timeframes"]["daily"]["active_ask_count"] == 0
+        assert len(c.get("/api/reports/daily").json()["reports"]) == 0
+
+        # Case 3: Populate warm cache using legacy integer `yes_ask` / `no_ask` fields (no `*_dollars` or `*_bid`),
+        # then simulate sudden HTTP 429 and verify AutoPilot falls back to cached board, syncs P0, and places order!
+        km._public_cache.clear()
+        km._last_good_public_cache.clear()
+
+        live_spot = 4340.00
+        auto_ref = c.post(
+            "/api/auto/run",
+            json={
+                "timeframe": "daily",
+                "target_date": target_dt,
+                "chain_id": "ens_ref3_aligned",
+                "custom_base_price": live_spot,
+            },
+        ).json()
+        pred_dir = auto_ref["predicted_dir"]
+        tp1_p = auto_ref["kalshi_targets"]["tp1"]["price"]
+        tp3_p = auto_ref["kalshi_targets"]["tp3"]["price"]
+
+        if pred_dir == "UP":
+            k1 = round(min(live_spot - 0.5, tp1_p - 0.5), 2)
+            k2 = round(live_spot, 2)
+            k3 = round(max(live_spot + 1.0, tp3_p - 0.25), 2)
+            legacy_mkts = [
+                {"ticker": f"KXGOLDD-26DEC2117-T{k1:.2f}", "event_ticker": "KXGOLDD-26DEC2117", "status": "open", "strike_type": "greater", "floor_strike": k1, "close_time": close_iso, "yes_ask": 38, "no_ask": 65},
+                {"ticker": f"KXGOLDD-26DEC2117-ATM{k2:.2f}", "event_ticker": "KXGOLDD-26DEC2117", "status": "open", "strike_type": "greater", "floor_strike": k2, "close_time": close_iso, "yes_ask": 51, "no_ask": 51},
+                {"ticker": f"KXGOLDD-26DEC2117-T{k3:.2f}", "event_ticker": "KXGOLDD-26DEC2117", "status": "open", "strike_type": "greater", "floor_strike": k3, "close_time": close_iso, "yes_ask": 12, "no_ask": 91},
+            ]
+        else:
+            k1 = round(max(live_spot + 0.5, tp1_p + 0.5), 2)
+            k2 = round(live_spot, 2)
+            k3 = round(min(live_spot - 1.0, tp3_p + 0.25), 2)
+            legacy_mkts = [
+                {"ticker": f"KXGOLDD-26DEC2117-T{k1:.2f}", "event_ticker": "KXGOLDD-26DEC2117", "status": "open", "strike_type": "greater", "floor_strike": k1, "close_time": close_iso, "yes_ask": 63, "no_ask": 39},
+                {"ticker": f"KXGOLDD-26DEC2117-ATM{k2:.2f}", "event_ticker": "KXGOLDD-26DEC2117", "status": "open", "strike_type": "greater", "floor_strike": k2, "close_time": close_iso, "yes_ask": 51, "no_ask": 51},
+                {"ticker": f"KXGOLDD-26DEC2117-T{k3:.2f}", "event_ticker": "KXGOLDD-26DEC2117", "status": "open", "strike_type": "greater", "floor_strike": k3, "close_time": close_iso, "yes_ask": 90, "no_ask": 12},
+            ]
+
+        def _req_legacy_ok(method, endpoint_path, params=None, **_kwargs):
+            if endpoint_path == "/markets":
+                if (params or {}).get("series_ticker") == "KXGOLDD":
+                    return {"markets": list(legacy_mkts)}
+                return {"markets": []}
+            if endpoint_path == "/events":
+                if (params or {}).get("series_ticker") == "KXGOLDD":
+                    return {"events": [{"event_ticker": "KXGOLDD-26DEC2117", "series_ticker": "KXGOLDD", "strike_date": close_iso}]}
+                return {"events": []}
+            if endpoint_path == "/events/KXGOLDD-26DEC2117":
+                return {"event": {"event_ticker": "KXGOLDD-26DEC2117", "series_ticker": "KXGOLDD", "strike_date": close_iso}, "markets": list(legacy_mkts)}
+            if endpoint_path.endswith("/orderbook"):
+                return {"orderbook": {"yes": [[49, 40]], "no": [[49, 40]]}}
+            return {}
+
+        monkeypatch.setattr(km, "_request_kalshi", _req_legacy_ok)
+        # Prime Kalshi panel cache via GET /api/kalshi/markets (just like user viewing Tab 2)
+        r_panel = c.get("/api/kalshi/markets", params={"timeframe": "daily", "target_date": target_dt, "force_refresh": "true"})
+        assert r_panel.status_code == 200
+        assert r_panel.json()["implied_spot_price"] == pytest.approx(live_spot, abs=5.0)
+
+        # Expire TTL and switch _request_kalshi to HTTP 429 -> must fall back to _last_good_public_cache!
+        for k_cache in list(km._public_cache.keys()):
+            ts_old, payload_old = km._public_cache[k_cache]
+            km._public_cache[k_cache] = (ts_old - 999.0, payload_old)
+        monkeypatch.setattr(km, "_request_kalshi", _raise_429)
+
+        cyc_fallback = app.state.autopilot.run_once_sync(
+            ignore_time_window=False,
+            now_utc=monday_1100_utc,
+            trigger_source="SCHEDULER",
+        )
+        assert cyc_fallback["timeframes"]["daily"]["action"] == "ORDER_PLACED"
+        rep_fb = c.get("/api/reports/daily").json()["reports"][0]
+        assert rep_fb["status"] == "OPEN"
+        assert rep_fb["base_price_source"] == "kalshi_implied_spot"
+        assert rep_fb["base_price"] == pytest.approx(live_spot, abs=5.0)
+
+
+def test_delete_daily_report_unlocks_skipped_and_dry_run_blocks_live_400_and_enforces_app_password(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """
+    AutoPilot Edge Test C (`DELETE /api/reports/daily/{report_id}`):
+    - Allows deleting `SKIPPED_*` / `WAITING_*` records and releases the day's idempotency lock.
+    - Allows deleting `DRY_RUN` test records (cleaning linked paper orders and releasing idempotency lock).
+    - Blocks deleting executed `LIVE` records (`OPEN`, `TP_HIT`, `SETTLED_WIN`, `SETTLED_LOSS`) with HTTP 400 Persian error,
+      while still allowing reset of `LIVE` `SKIPPED_*` locks.
+    - Enforces `APP_PASSWORD` HTTP 401 when locked.
+    """
+    app = create_app(data_dir=tmp_path / "ap_delete_rep")
+    with TestClient(app) as c:
+        pending_dt = "2026-12-21"
+        ar = c.post(
+            "/api/auto/run",
+            json={"timeframe": "daily", "target_date": pending_dt, "chain_id": "ens_ref3_aligned"},
+        ).json()
+        _install_mutable_autopilot_kalshi_board(
+            monkeypatch,
+            app,
+            series_ticker="KXGOLDD",
+            event_ticker="KXGOLDD-26DEC2117",
+            settlement_date=pending_dt,
+            p0=ar["kalshi_targets"]["base_price"],
+            tp1_price=ar["kalshi_targets"]["tp1"]["price"],
+            tp3_price=ar["kalshi_targets"]["tp3"]["price"],
+            predicted_dir=ar["predicted_dir"],
+        )
+
+        # 1) Create a DRY_RUN OPEN report -> verify IDEMPOTENT_SKIP -> DELETE unlocks it for re-test!
+        c.post(
+            "/api/autopilot/config",
+            json={
+                "enabled": True,
+                "execution_mode": "DRY_RUN",
+                "daily_enabled": True,
+                "daily_chain_id": "ens_ref3_aligned",
+                "min_consensus_level": "ANY",
+                "min_net_edge_cents": 1.0,
+                "auto_sync_sheets": False,
+            },
+        )
+        run1 = c.post("/api/autopilot/run-now", json={"ignore_time_window": True}).json()
+        assert run1["cycle"]["timeframes"]["daily"]["action"] == "ORDER_PLACED"
+        dry_rep_id = run1["cycle"]["timeframes"]["daily"]["report_id"]
+        assert len(app.state.kalshi_manager._load_paper_trades()) >= 1
+
+        # Second run is blocked by idempotency lock
+        run_locked = c.post("/api/autopilot/run-now", json={"ignore_time_window": True}).json()
+        assert run_locked["cycle"]["timeframes"]["daily"]["action"] == "IDEMPOTENT_SKIP"
+
+        # Delete DRY_RUN test report -> HTTP 200, paper trades cleaned, lock released!
+        r_del_dry = c.delete(f"/api/reports/daily/{dry_rep_id}")
+        assert r_del_dry.status_code == 200
+        assert r_del_dry.json()["deleted_report_id"] == dry_rep_id
+        assert len(app.state.kalshi_manager._load_paper_trades()) == 0
+        assert len(c.get("/api/reports/daily").json()["reports"]) == 0
+
+        # Now Run-Now places a fresh order without hitting IDEMPOTENT_SKIP!
+        run2 = c.post("/api/autopilot/run-now", json={"ignore_time_window": True}).json()
+        assert run2["cycle"]["timeframes"]["daily"]["action"] == "ORDER_PLACED"
+        dry_rep_id_2 = run2["cycle"]["timeframes"]["daily"]["report_id"]
+        assert c.delete(f"/api/reports/daily/{dry_rep_id_2}").status_code == 200
+
+        # 2) Seed a SKIPPED_NO_EDGE record, a LIVE SKIPPED_NO_EDGE record, and an executed LIVE OPEN record
+        sample_reports = [
+            {
+                "report_id": "rep-skip-dry-1",
+                "idempotency_key": f"daily:{pending_dt}:KXGOLDD-26DEC2117:DRY_RUN",
+                "is_locked_final": True,
+                "source": "AUTOPILOT",
+                "execution_mode": "DRY_RUN",
+                "timeframe": "daily",
+                "target_date": pending_dt,
+                "event_ticker": "KXGOLDD-26DEC2117",
+                "status": "SKIPPED_NO_EDGE",
+                "status_label_fa": "ردشده",
+                "legs": [],
+            },
+            {
+                "report_id": "rep-skip-live-1",
+                "idempotency_key": f"daily:{pending_dt}:KXGOLDD-26DEC2117:LIVE",
+                "is_locked_final": True,
+                "source": "AUTOPILOT",
+                "execution_mode": "LIVE",
+                "timeframe": "daily",
+                "target_date": pending_dt,
+                "event_ticker": "KXGOLDD-26DEC2117",
+                "status": "SKIPPED_NO_EDGE",
+                "status_label_fa": "ردشده",
+                "legs": [],
+            },
+            {
+                "report_id": "rep-exec-live-1",
+                "idempotency_key": "daily:2026-12-22:KXGOLDD-26DEC2217:LIVE",
+                "is_locked_final": True,
+                "source": "AUTOPILOT",
+                "execution_mode": "LIVE",
+                "timeframe": "daily",
+                "target_date": "2026-12-22",
+                "event_ticker": "KXGOLDD-26DEC2217",
+                "status": "OPEN",
+                "status_label_fa": "پوزیشن باز (در جریان)",
+                "total_contracts": 5,
+                "total_cost_usd": 20.0,
+                "legs": [{"ticker": "KXGOLDD-26DEC2217-T4300", "contracts": 5}],
+            },
+        ]
+        app.state.autopilot._save_reports(sample_reports)
+
+        # Executed LIVE record MUST be blocked with HTTP 400 Persian message
+        r_live_block = c.delete("/api/reports/daily/rep-exec-live-1")
+        assert r_live_block.status_code == 400
+        assert "LIVE" in r_live_block.json()["detail"] or "حسابرسی" in r_live_block.json()["detail"]
+
+        # SKIPPED_* records (both DRY_RUN and LIVE) succeed with HTTP 200
+        assert c.delete("/api/reports/daily/rep-skip-dry-1").status_code == 200
+        assert c.delete("/api/reports/daily/rep-skip-live-1").status_code == 200
+
+        # Non-existent report_id returns HTTP 404
+        assert c.delete("/api/reports/daily/rep-does-not-exist").status_code == 404
+
+        # Executed LIVE record is still preserved intact
+        remaining = c.get("/api/reports/daily").json()["reports"]
+        assert [r["report_id"] for r in remaining] == ["rep-exec-live-1"]
+
+        # 3) APP_PASSWORD auth lock check on DELETE /api/reports/daily/{report_id}
+        pw = "DeleteReportGuard#2026"
+        monkeypatch.setenv("APP_PASSWORD", pw)
+        unauth_del = c.delete("/api/reports/daily/rep-exec-live-1")
+        assert unauth_del.status_code == 401
+        authed_del = c.delete(
+            "/api/reports/daily/rep-exec-live-1",
+            headers={"Authorization": f"Bearer {pw}"},
+        )
+        assert authed_del.status_code == 400
+
 
 

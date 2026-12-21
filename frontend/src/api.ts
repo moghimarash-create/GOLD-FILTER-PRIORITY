@@ -542,6 +542,24 @@ export const api = {
     });
   },
 
+  deleteDailyReport(report_id: string): Promise<
+    DailyReportsResponse & {
+      deleted_report_id: string;
+      released_idempotency_key?: string | null;
+      target_date?: string | null;
+      event_ticker?: string | null;
+      execution_mode: string;
+      previous_status: string;
+      removed_paper_orders_count: number;
+      status: AutoPilotStatusResponse;
+      message: string;
+    }
+  > {
+    return requestJson(`/api/reports/daily/${encodeURIComponent(report_id)}`, {
+      method: 'DELETE',
+    });
+  },
+
   async downloadDailyReportsXlsx(params?: {
     timeframe?: string;
     mode?: string;

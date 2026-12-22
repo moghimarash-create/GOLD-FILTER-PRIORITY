@@ -25,6 +25,7 @@ import { api } from '../api';
 import {
   ConsensusSizingMeta,
   ConsensusSizingTier,
+  DUAL_PULLBACK_BADGE_FA,
   KalshiBarbellLeg,
   KalshiBasePriceSource,
   KalshiBoardTab,
@@ -40,7 +41,6 @@ import {
   KalshiTargetLevel,
   KalshiTargetsPayload,
   ManualFilterInput,
-  STRATEGY4_BADGE_FA,
   TimeframeMode,
 } from '../types';
 import {
@@ -234,11 +234,11 @@ export const KalshiTargetLadderPanel: React.FC<Props> = ({
   // Consensus-Scaled Quarter-Kelly & Dynamic Strategy 4 Hybrid Split toggle (default enabled)
   const [consensusSizingEnabled, setConsensusSizingEnabled] = useState<boolean>(true);
 
-  // Editable Strategy 4 1..3 leg overrides keyed by market ticker
+  // Editable DUAL_ATM_PULLBACK_V1 2-leg overrides keyed by market ticker (No-TP by default)
   const [legOverridesByTicker, setLegOverridesByTicker] = useState<
     Record<string, { count?: number; priceCents?: number; tpCents?: number | null }>
   >({});
-  const [barbellAutoTp, setBarbellAutoTp] = useState<boolean>(true);
+  const [barbellAutoTp, setBarbellAutoTp] = useState<boolean>(false);
 
   const handleToggleConsensusSizing = useCallback((next: boolean) => {
     setConsensusSizingEnabled(next);
@@ -411,8 +411,8 @@ export const KalshiTargetLadderPanel: React.FC<Props> = ({
       kalshi?.consensus_sizing;
     const tier: ConsensusSizingTier = (baseMeta?.tier as ConsensusSizingTier) || 'FULL';
     const rawMult = Number.isFinite(baseMeta?.raw_multiplier) ? Number(baseMeta!.raw_multiplier) : 1.0;
-    const defaultRawAnchor = tier === 'CAUTIOUS' ? 75 : tier === 'CONTRARIAN' ? 100 : 50;
-    const defaultRawSplit = tier === 'CAUTIOUS' ? '75/25' : tier === 'CONTRARIAN' ? '100/0' : '50/30/20';
+    const defaultRawAnchor = tier === 'CAUTIOUS' ? 50 : tier === 'CONTRARIAN' ? 100 : 60;
+    const defaultRawSplit = tier === 'CAUTIOUS' ? '50/50' : tier === 'CONTRARIAN' ? '100/0' : '60/40';
     const rawAnchorPct = Number.isFinite(baseMeta?.raw_anchor_weight_pct)
       ? Number(baseMeta!.raw_anchor_weight_pct)
       : defaultRawAnchor;
@@ -420,22 +420,22 @@ export const KalshiTargetLadderPanel: React.FC<Props> = ({
       ? Number(baseMeta!.raw_sniper_weight_pct)
       : 100 - rawAnchorPct;
     const effMult = consensusSizingEnabled ? rawMult : 1.0;
-    const anchorWeightPct = consensusSizingEnabled ? rawAnchorPct : 50;
-    const sniperWeightPct = consensusSizingEnabled ? rawSniperPct : 50;
+    const anchorWeightPct = consensusSizingEnabled ? rawAnchorPct : 60;
+    const sniperWeightPct = consensusSizingEnabled ? rawSniperPct : 40;
     const rawSplitLabel = baseMeta?.raw_barbell_split_label || defaultRawSplit;
     const splitLabel = consensusSizingEnabled
       ? baseMeta?.barbell_split_label || rawSplitLabel
-      : '50/30/20';
+      : '60/40';
     const splitLabelFa = toPersianDigits(splitLabel);
     const rawBadgeText =
-      baseMeta?.badge_text || 'توافق کامل ۳ از ۳ ★ · سایز ۱۰۰٪ (1.00x) · هیبرید ۵۰/۳۰/۲۰';
+      baseMeta?.badge_text || 'توافق کامل ۳ از ۳ ★ · سایز ۱۰۰٪ (1.00x) · دو پوزیشنی ۶۰/۴۰';
     const effectiveBadgeText = consensusSizingEnabled
       ? baseMeta?.effective_badge_text || rawBadgeText
-      : `ضریب هوشمند غیرفعال · سایز ۱۰۰٪ (1.00x) · هیبرید ۳ پله ۵۰/۳۰/۲۰`;
+      : `ضریب هوشمند غیرفعال · سایز ۱۰۰٪ (1.00x) · دو پوزیشنی ۶۰/۴۰ (بدون TP)`;
     const strategyBadgeFa =
       baseMeta?.strategy_badge_fa ||
       liveBoard?.barbell_recommendation?.strategy_badge_fa ||
-      STRATEGY4_BADGE_FA;
+      DUAL_PULLBACK_BADGE_FA;
 
     const tierVisuals: Record<
       ConsensusSizingTier,
@@ -727,6 +727,11 @@ export const KalshiTargetLadderPanel: React.FC<Props> = ({
           side: planLg.side,
           count: Math.max(1, c),
           priceCents: Math.min(99, Math.max(1, p)),
+          bidCents: planLg.bid_cents ?? null,
+          currentAskCents: planLg.current_ask_cents ?? planLg.price_cents,
+          targetLimitCents: planLg.target_limit_cents ?? null,
+          cancelAfterEt: planLg.cancel_after_et ?? null,
+          isRestingPullback: planLg.role === 'pullback_limit',
           fairCents: planLg.fair_cents,
           enableAutoTp: Boolean(hasTp),
           autoTpCents: clampedTp,
@@ -1900,7 +1905,7 @@ export const KalshiTargetLadderPanel: React.FC<Props> = ({
                     </div>
                   )}
 
-                  {/* Dynamic Consensus-Scaled Strategy 4 Adaptive Hybrid One-Click Execution Card */}
+                  {/* Dynamic Consensus-Scaled DUAL_ATM_PULLBACK_V1 One-Click Execution Card */}
                   {bbRec?.available && ((bbRec.legs && bbRec.legs.length > 0) || bbRec.safe_anchor || bbRec.sniper_leg) && (() => {
                     const bbSniperPct =
                       bbRec.sniper_weight_pct ?? activeConsensusSizing.sniperWeightPct;
@@ -1922,6 +1927,66 @@ export const KalshiTargetLadderPanel: React.FC<Props> = ({
                       planLegs.length >= 3
                         ? 'grid-cols-1 lg:grid-cols-3'
                         : 'grid-cols-1 lg:grid-cols-2';
+
+                    const resolveLiveLeg2Badge = (lg: KalshiBarbellLeg, effPrc: number) => {
+                      const expEt = lg.cancel_after_et || '11:30';
+                      if (executionMode === 'live' && kalshiStatus?.connected) {
+                        const livePos = (portfolio?.positions || []).find(
+                          (p) => p.ticker === lg.ticker && p.side === lg.side && p.contracts > 0
+                        );
+                        const liveRest = (portfolio?.resting_orders || []).find(
+                          (o) =>
+                            o.ticker === lg.ticker &&
+                            String(o.action || '').toLowerCase() === 'buy' &&
+                            o.remaining_count > 0
+                        );
+                        if (livePos && !liveRest) {
+                          return {
+                            text: 'FILLED در پولبک',
+                            cls: 'bg-emerald-100 text-emerald-950 border-emerald-400',
+                          };
+                        }
+                        if (liveRest) {
+                          return {
+                            text: `RESTING @ ${liveRest.price_cents ?? effPrc}¢ تا ${expEt} ET`,
+                            cls: 'bg-amber-100 text-amber-950 border-amber-400',
+                          };
+                        }
+                      } else {
+                        const matchingPaper = (portfolio?.paper_trades || []).find(
+                          (pt) =>
+                            pt.ticker === lg.ticker &&
+                            pt.side === lg.side &&
+                            (pt.target_date === kalshi.target_date || !pt.target_date) &&
+                            (pt.barbell_leg === 'pullback_limit' || pt.status === 'resting' || pt.status === 'canceled')
+                        );
+                        if (matchingPaper) {
+                          if (matchingPaper.status === 'open' || matchingPaper.status === 'settled') {
+                            return {
+                              text: 'FILLED در پولبک',
+                              cls: 'bg-emerald-100 text-emerald-950 border-emerald-400',
+                            };
+                          }
+                          if (matchingPaper.status === 'canceled') {
+                            return {
+                              text: 'CANCELED 11:30',
+                              cls: 'bg-slate-200 text-slate-700 border-slate-300',
+                            };
+                          }
+                          if (matchingPaper.status === 'resting') {
+                            return {
+                              text: `RESTING @ ${matchingPaper.price_cents}¢ تا ${expEt} ET`,
+                              cls: 'bg-amber-100 text-amber-950 border-amber-400',
+                            };
+                          }
+                        }
+                      }
+                      return {
+                        text: `RESTING @ ${effPrc}¢ تا ${expEt} ET`,
+                        cls: 'bg-amber-100 text-amber-950 border-amber-400',
+                      };
+                    };
+
                     return (
                       <CollapsibleBox
                         storageKey={`${storageKeyPrefix}_barbell_70_30`}
@@ -1933,54 +1998,54 @@ export const KalshiTargetLadderPanel: React.FC<Props> = ({
                         icon={<Sparkles className="h-4 w-4 text-amber-600" />}
                         title={
                           <span>
-                            پیشنهاد خودکار سبد هیبرید {bbSplitFa} از تابلوی زنده کالشی (هم‌جهت با
+                            پیشنهاد خودکار دو پوزیشنی {bbSplitFa} از تابلوی زنده کالشی (هم‌جهت با
                             سیگنال <span className="font-mono">{kalshi.predicted_dir}</span> ➔ خرید{' '}
-                            <span className="font-mono">{bbRec.side}</span> در بازه ۱۴¢–۶۲¢)
+                            <span className="font-mono">{bbRec.side}</span> · بدون TP)
                           </span>
                         }
                         summaryPills={
                           <>
-                            <span className="px-2 py-0.5 rounded bg-slate-900 text-amber-300 text-[10px] font-extrabold">
+                            <span
+                              data-testid="kalshi-active-strategy-badge"
+                              className="px-2 py-0.5 rounded bg-slate-900 text-amber-300 text-[10px] font-extrabold"
+                            >
                               {stratBadge}
                             </span>
                             <span
                               className={`px-2 py-0.5 rounded border text-[10px] font-extrabold ${activeConsensusSizing.pillCls}`}
                             >
                               <span className="font-mono ltr-num">{bbMult.toFixed(2)}x</span> ·{' '}
-                              هیبرید {bbSplitFa}
+                              نسبت {bbSplitFa}
                             </span>
                             {planLegs.map((pl) => (
                               <span
                                 key={pl.ticker}
                                 className={`px-2 py-0.5 rounded border font-mono font-bold ltr-num ${
-                                  pl.role === 'safe_anchor'
+                                  pl.role === 'atm_50' || pl.role === 'safe_anchor'
                                     ? 'bg-teal-100 text-teal-950 border-teal-300'
+                                    : pl.role === 'pullback_limit'
+                                    ? 'bg-amber-100 text-amber-950 border-amber-400'
                                     : pl.role === 'accelerator'
                                     ? 'bg-sky-100 text-sky-950 border-sky-300'
                                     : 'bg-indigo-100 text-indigo-950 border-indigo-300'
                                 }`}
                               >
-                                {toPersianDigits(pl.weight_pct)}٪: {pl.ticker} @ {pl.price_cents}¢
+                                {toPersianDigits(pl.weight_pct)}٪: {pl.ticker} @{' '}
+                                {pl.role === 'pullback_limit' ? `Limit ${pl.price_cents}¢` : `${pl.price_cents}¢`}
                               </span>
                             ))}
                             {bbSniperPct === 0 && planLegs.length === 1 && (
                               <span className="px-2 py-0.5 rounded bg-rose-100 text-rose-900 border border-rose-300 text-[10px] font-extrabold">
-                                ۰٪ اسنایپر (دفاعی ۱۰۰/۰)
+                                ۰٪ پله پولبک (دفاعی ۱۰۰/۰)
                               </span>
                             )}
                           </>
                         }
                         headerRight={
                           <div className="flex flex-wrap items-center gap-2 text-[11px]">
-                            <label className="inline-flex items-center gap-1.5 font-bold text-amber-950 cursor-pointer">
-                              <input
-                                type="checkbox"
-                                checked={barbellAutoTp}
-                                onChange={(e) => setBarbellAutoTp(e.target.checked)}
-                                className="accent-amber-600"
-                              />
-                              <span>ثبت خودکار خروج Free-Roll و محافظ سود</span>
-                            </label>
+                            <span className="rounded border border-indigo-300 bg-indigo-50 px-2 py-0.5 text-[10px] font-extrabold text-indigo-950">
+                              🔒 بدون TP · تسویه ۱۷:۰۰ ($0 کارمزد خروج)
+                            </span>
 
                             <button
                               type="button"
@@ -1995,8 +2060,8 @@ export const KalshiTargetLadderPanel: React.FC<Props> = ({
                               <Zap className="h-3.5 w-3.5" />
                               <span>
                                 {executionMode === 'live'
-                                  ? `بررسی و اجرای سبد هیبرید (${planLegs.length} پله · LIVE)`
-                                  : `اجرای سبد هیبرید (${planLegs.length} پله · Dry-Run)`}
+                                  ? `بررسی و اجرای دو پوزیشنی (${planLegs.length} پله · LIVE)`
+                                  : `اجرای دو پوزیشنی (${planLegs.length} پله · Dry-Run)`}
                               </span>
                             </button>
                           </div>
@@ -2027,6 +2092,11 @@ export const KalshiTargetLadderPanel: React.FC<Props> = ({
                           </div>
 
                           <div className="flex flex-wrap items-center gap-2 font-mono text-[11px]">
+                            {typeof bbRec.signal_win_prob_q === 'number' && (
+                              <span className="rounded bg-white/95 border border-emerald-300 px-2 py-0.5 text-emerald-950 ltr-num">
+                                q={(bbRec.signal_win_prob_q * 100).toFixed(1)}%
+                              </span>
+                            )}
                             {bbRec.recommended_budget_usd !== undefined && (
                               <span className="rounded bg-white/95 border border-slate-300 px-2 py-0.5 text-slate-800">
                                 بودجه سبد:{' '}
@@ -2050,6 +2120,7 @@ export const KalshiTargetLadderPanel: React.FC<Props> = ({
 
                         <div className={`grid ${gridColsCls} gap-2.5 text-xs`}>
                           {planLegs.map((lg) => {
+                            const isPullbackLeg = lg.role === 'pullback_limit';
                             const ov = legOverridesByTicker[lg.ticker] || {};
                             const effCnt = ov.count ?? lg.contracts;
                             const effPrc = ov.priceCents ?? lg.price_cents;
@@ -2058,6 +2129,7 @@ export const KalshiTargetLadderPanel: React.FC<Props> = ({
                               fairCents: lg.fair_cents,
                               priceCents: effPrc,
                               contracts: effCnt,
+                              isMaker: isPullbackLeg,
                             });
                             const cEff = effPrc / 100 + liveMet.activeFeeDollars / Math.max(1, effCnt);
                             const evPct =
@@ -2072,10 +2144,12 @@ export const KalshiTargetLadderPanel: React.FC<Props> = ({
                               barbellAutoTp && effTp !== null && effTp !== undefined
                                 ? Math.min(effCnt, Math.max(1, lg.tp_sell_contracts ?? effCnt))
                                 : 0;
-                            const runnerCnt = Math.max(0, effCnt - tpSellCnt);
+                            const leg2Badge = isPullbackLeg ? resolveLiveLeg2Badge(lg, effPrc) : null;
                             const borderCls =
-                              lg.role === 'safe_anchor'
+                              lg.role === 'atm_50' || lg.role === 'safe_anchor'
                                 ? 'border-teal-300 bg-teal-50/50'
+                                : isPullbackLeg
+                                ? 'border-amber-400 bg-amber-50/55'
                                 : lg.role === 'accelerator'
                                 ? 'border-sky-300 bg-sky-50/50'
                                 : 'border-indigo-300 bg-indigo-50/50';
@@ -2088,7 +2162,15 @@ export const KalshiTargetLadderPanel: React.FC<Props> = ({
                                   <span className="font-extrabold text-slate-900">
                                     {lg.role_label} ({toPersianDigits(lg.weight_pct)}٪)
                                   </span>
-                                  <div className="flex items-center gap-1">
+                                  <div className="flex items-center gap-1 flex-wrap">
+                                    {leg2Badge && (
+                                      <span
+                                        data-testid="kalshi-leg2-live-status-badge"
+                                        className={`rounded border px-1.5 py-0.5 font-mono text-[10px] font-extrabold ltr-num ${leg2Badge.cls}`}
+                                      >
+                                        {leg2Badge.text}
+                                      </span>
+                                    )}
                                     <span className="rounded bg-emerald-600 text-white px-1.5 py-0.5 font-mono text-[10px] font-extrabold ltr-num">
                                       EV/$: {evPct >= 0 ? '+' : ''}
                                       {evPct.toFixed(1)}%
@@ -2130,7 +2212,9 @@ export const KalshiTargetLadderPanel: React.FC<Props> = ({
                                           )
                                         </span>
                                       )}
-                                    <span className="text-slate-600">قیمت ¢:</span>
+                                    <span className="text-slate-600">
+                                      {isPullbackLeg ? 'لیمیت ¢:' : 'قیمت ¢:'}
+                                    </span>
                                     <input
                                       dir="ltr"
                                       type="number"
@@ -2152,34 +2236,10 @@ export const KalshiTargetLadderPanel: React.FC<Props> = ({
                                       }
                                       className="h-6 w-14 rounded border border-slate-300 bg-white px-1 font-mono font-bold text-center"
                                     />
-                                    {barbellAutoTp && effTp !== null && effTp !== undefined && (
-                                      <>
-                                        <span className="text-amber-800 font-bold">TP ¢:</span>
-                                        <input
-                                          dir="ltr"
-                                          type="number"
-                                          min={effPrc + 1}
-                                          max={98}
-                                          step={1}
-                                          value={effTp}
-                                          onChange={(e) =>
-                                            setLegOverridesByTicker((prev) => ({
-                                              ...prev,
-                                              [lg.ticker]: {
-                                                ...prev[lg.ticker],
-                                                tpCents: Math.min(
-                                                  98,
-                                                  Math.max(
-                                                    effPrc + 1,
-                                                    Math.round(Number(e.target.value) || effPrc + 1)
-                                                  )
-                                                ),
-                                              },
-                                            }))
-                                          }
-                                          className="h-6 w-14 rounded border border-amber-400 bg-white px-1 font-mono font-bold text-center"
-                                        />
-                                      </>
+                                    {isPullbackLeg && lg.current_ask_cents && (
+                                      <span className="text-[10px] font-mono text-amber-900 ltr-num">
+                                        (مظنه فعلی: {lg.bid_cents ?? '—'}¢/{lg.current_ask_cents}¢)
+                                      </span>
                                     )}
                                   </div>
 
@@ -2187,8 +2247,10 @@ export const KalshiTargetLadderPanel: React.FC<Props> = ({
                                     Fair:{lg.fair_cents.toFixed(0)}¢ ({lg.win_twins}/
                                     {lg.total_twins}) · Net:
                                     {liveMet.netEdgeCents >= 0 ? '+' : ''}
-                                    {liveMet.netEdgeCents.toFixed(1)}¢ · Cost:$
-                                    {liveMet.totalCostDollars.toFixed(2)} (Fee:$
+                                    {liveMet.netEdgeCents.toFixed(1)}¢ ·{' '}
+                                    {isPullbackLeg ? 'Committed' : 'Cost'}:$
+                                    {liveMet.totalCostDollars.toFixed(2)} (
+                                    {isPullbackLeg ? 'MakerFee' : 'Fee'}:$
                                     {liveMet.activeFeeDollars.toFixed(2)})
                                   </div>
                                 </div>
@@ -2196,20 +2258,21 @@ export const KalshiTargetLadderPanel: React.FC<Props> = ({
                                 <div className="pt-1 border-t border-slate-200/80 flex flex-wrap items-center justify-between gap-1 text-[10px] font-bold">
                                   {tpSellCnt > 0 && effTp !== null && effTp !== undefined ? (
                                     <span className="text-amber-900">
-                                      {lg.role === 'safe_anchor'
-                                        ? `🛡️ فروش Free-Roll: ${tpSellCnt}× @ ${effTp}¢`
-                                        : `🎯 فروش محافظ سود: ${tpSellCnt}× @ ${effTp}¢`}
+                                      🎯 فروش محافظ سود: {tpSellCnt}× @ {effTp}¢
+                                    </span>
+                                  ) : isPullbackLeg ? (
+                                    <span className="text-amber-950">
+                                      ⏳ سفارش استراحت‌کننده Resting Maker · انقضای خودکار{' '}
+                                      {lg.cancel_after_et || '11:30'} ET · بدون TP
                                     </span>
                                   ) : (
-                                    <span className="text-indigo-900">
-                                      🚀 بدون فروش زودهنگام زیر ۹۰¢
+                                    <span className="text-teal-950">
+                                      🔒 ورود فوری ATM (~۵۰¢) · بدون TP · نگهداری تا ۱۷:۰۰ ET
                                     </span>
                                   )}
-                                  {runnerCnt > 0 && (
-                                    <span className="rounded bg-indigo-100 text-indigo-950 border border-indigo-300 px-1.5 py-0.2 font-mono ltr-num">
-                                      Runner آزاد: {runnerCnt}× → $1.00
-                                    </span>
-                                  )}
+                                  <span className="rounded bg-indigo-100 text-indigo-950 border border-indigo-300 px-1.5 py-0.2 font-mono ltr-num">
+                                    No-TP: {effCnt}× → $1.00 ($0 Exit Fee)
+                                  </span>
                                 </div>
                               </div>
                             );
@@ -2221,12 +2284,12 @@ export const KalshiTargetLadderPanel: React.FC<Props> = ({
                               className="rounded-xl border border-rose-300 bg-rose-50/70 p-2.5 flex flex-col justify-center gap-1 text-[11px] text-rose-950"
                             >
                               <div className="font-extrabold">
-                                پله‌های ۲ و ۳ (۰٪ — غیرفعال در حالت خلاف اجماع مرجع ⛔)
+                                پله ۲ پولبک (۰٪ — غیرفعال در حالت خلاف اجماع مرجع ⛔)
                               </div>
                               <div className="text-rose-800 font-medium">
-                                ۰ قرارداد شتاب‌دهنده/رانر · ۱۰۰٪ بودجه دفاعی تعدیل‌شده (
+                                ۰ قرارداد لیمیت پولبک · ۱۰۰٪ بودجه دفاعی تعدیل‌شده (
                                 <span className="font-mono ltr-num">0.25x</span>) صرفاً روی پله ۱
-                                لنگر امن متمرکز شده است.
+                                ATM (~۵۰¢) متمرکز شده است.
                               </div>
                             </div>
                           )}
@@ -2343,8 +2406,10 @@ export const KalshiTargetLadderPanel: React.FC<Props> = ({
                                 (l) => l.ticker === mkt.ticker
                               );
                               const isAnchor =
+                                matchedPlanLeg?.role === 'atm_50' ||
                                 matchedPlanLeg?.role === 'safe_anchor' ||
                                 (!bbRec?.legs && bbRec?.safe_anchor?.ticker === mkt.ticker);
+                              const isPullbackLeg = matchedPlanLeg?.role === 'pullback_limit';
                               const isAccel = matchedPlanLeg?.role === 'accelerator';
                               const rowSniperPct =
                                 bbRec?.sniper_weight_pct ?? activeConsensusSizing.sniperWeightPct;
@@ -2385,7 +2450,7 @@ export const KalshiTargetLadderPanel: React.FC<Props> = ({
                                 <React.Fragment key={mkt.ticker}>
                                   <tr
                                     className={`transition-colors ${
-                                      isAnchor || isAccel || isRunner
+                                      isAnchor || isPullbackLeg || isAccel || isRunner
                                         ? 'bg-amber-50/80 hover:bg-amber-100/60'
                                         : posNet
                                         ? 'bg-emerald-50/60 hover:bg-emerald-100/50'
@@ -2419,7 +2484,12 @@ export const KalshiTargetLadderPanel: React.FC<Props> = ({
                                         </button>
                                         {isAnchor && (
                                           <span className="rounded bg-teal-600 text-white px-1.5 py-0.2 text-[9px] font-extrabold">
-                                            ★ پله ۱ Anchor {toPersianDigits(rowAnchorPct)}٪
+                                            ★ پله ۱ ATM ~50¢ ({toPersianDigits(rowAnchorPct)}٪)
+                                          </span>
+                                        )}
+                                        {isPullbackLeg && (
+                                          <span className="rounded bg-amber-600 text-white px-1.5 py-0.2 text-[9px] font-extrabold">
+                                            ⏳ پله ۲ لیمیت پولبک @{matchedPlanLeg?.price_cents}¢ ({toPersianDigits(matchedPlanLeg?.weight_pct ?? rowSniperPct)}٪ · انقضا ۱۱:۳۰)
                                           </span>
                                         )}
                                         {isAccel && (

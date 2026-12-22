@@ -604,6 +604,10 @@ class KalshiBarbellLegModel(BaseModel):
     side: str = "YES"
     count: int
     price_cents: int
+    bid_cents: Optional[float] = None
+    current_ask_cents: Optional[float] = None
+    target_limit_cents: Optional[int] = None
+    cancel_after_et: Optional[str] = None
     time_in_force: str = "good_till_canceled"
     auto_tp_cents: Optional[int] = None
     tp_sell_count: Optional[int] = None

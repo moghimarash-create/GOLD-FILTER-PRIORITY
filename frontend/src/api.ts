@@ -443,6 +443,10 @@ export const api = {
       side: 'YES' | 'NO';
       count: number;
       price_cents: number;
+      bid_cents?: number | null;
+      current_ask_cents?: number | null;
+      target_limit_cents?: number | null;
+      cancel_after_et?: string | null;
       time_in_force?: string;
       auto_tp_cents?: number | null;
       tp_sell_count?: number | null;

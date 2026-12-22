@@ -46,6 +46,11 @@ export interface BarbellLegDraft {
   side: 'YES' | 'NO';
   count: number;
   priceCents: number;
+  bidCents?: number | null;
+  currentAskCents?: number | null;
+  targetLimitCents?: number | null;
+  cancelAfterEt?: string | null;
+  isRestingPullback?: boolean;
   fairCents: number;
   enableAutoTp: boolean;
   autoTpCents: number | null;
@@ -183,12 +188,13 @@ export const KalshiOrderConfirmModal: React.FC<Props> = ({
             fairCents: lg.fairCents,
             priceCents: lg.priceCents,
             contracts: lg.count,
+            isMaker: Boolean(lg.isRestingPullback || lg.role === 'pullback_limit'),
           }).totalCostDollars
         );
         const totalBasketCost = legTotals.reduce((acc, v) => acc + v, 0);
         if (totalBasketCost > maxOrderUsd + 1e-6) {
           setErrorMsg(
-            `مجموع هزینه سبد باربل ($${totalBasketCost.toFixed(2)} با کارمزد) از سقف امنیتی مجاز ($${maxOrderUsd.toFixed(2)}) بیشتر است.`
+            `مجموع هزینه سبد ($${totalBasketCost.toFixed(2)} با کارمزد) از سقف امنیتی مجاز ($${maxOrderUsd.toFixed(2)}) بیشتر است.`
           );
           setSubmitting(false);
           return;
@@ -204,6 +210,10 @@ export const KalshiOrderConfirmModal: React.FC<Props> = ({
             side: lg.side,
             count: lg.count,
             price_cents: lg.priceCents,
+            bid_cents: lg.bidCents ?? null,
+            current_ask_cents: lg.currentAskCents ?? null,
+            target_limit_cents: lg.targetLimitCents ?? null,
+            cancel_after_et: lg.cancelAfterEt ?? null,
             time_in_force: 'good_till_canceled',
             auto_tp_cents: lg.enableAutoTp && lg.autoTpCents ? lg.autoTpCents : null,
             tp_sell_count: lg.enableAutoTp && lg.autoTpCents ? (lg.tpSellCount ?? null) : null,
@@ -513,11 +523,11 @@ export const KalshiOrderConfirmModal: React.FC<Props> = ({
             </>
             )
           ) : (
-            /* Dynamic Consensus-Scaled Strategy 4 Hybrid Basket Summary */
+            /* DUAL_ATM_PULLBACK_V1 Basket Summary */
             <div className="space-y-2.5">
               <div className="flex flex-wrap items-center justify-between gap-2">
                 <div className="font-extrabold text-slate-800">
-                  خلاصه سبد هیبرید {draft.splitLabel ? `(${draft.splitLabel})` : ''} · {draft.legs.length}{' '}
+                  خلاصه سبد دو پوزیشنی {draft.splitLabel ? `(${draft.splitLabel})` : ''} · {draft.legs.length}{' '}
                   پله هم‌جهت با سیگنال {draft.predictedDir}:
                 </div>
                 {draft.strategyBadgeFa && (
@@ -532,10 +542,12 @@ export const KalshiOrderConfirmModal: React.FC<Props> = ({
                 )}
               </div>
               {draft.legs.map((lg) => {
+                const isPullbackLeg = Boolean(lg.isRestingPullback || lg.role === 'pullback_limit');
                 const met = computeKalshiFeeAdjustedMetrics({
                   fairCents: lg.fairCents,
                   priceCents: lg.priceCents,
                   contracts: lg.count,
+                  isMaker: isPullbackLeg,
                 });
                 const v2 = previewKalshiV2OrderConversion({
                   action: 'buy',
@@ -560,9 +572,14 @@ export const KalshiOrderConfirmModal: React.FC<Props> = ({
                     key={lg.ticker}
                     className="rounded-xl border border-slate-200 bg-slate-50 p-3 space-y-1.5"
                   >
-                    <div className="flex items-center justify-between gap-2">
+                    <div className="flex items-center justify-between gap-2 flex-wrap">
                       <span className="font-extrabold text-slate-900">{lg.roleLabel}</span>
                       <div className="flex items-center gap-1.5">
+                        {isPullbackLeg && (
+                          <span className="rounded bg-amber-100 border border-amber-400 px-1.5 py-0.2 font-mono text-[10px] font-extrabold text-amber-950 ltr-num">
+                            RESTING @ {lg.priceCents}¢ تا {lg.cancelAfterEt || '11:30'} ET
+                          </span>
+                        )}
                         <span className="rounded bg-emerald-100 border border-emerald-300 px-1.5 py-0.2 font-mono text-[10px] font-extrabold text-emerald-950 ltr-num">
                           EV/$: {evPct >= 0 ? '+' : ''}
                           {evPct.toFixed(1)}%
@@ -572,11 +589,16 @@ export const KalshiOrderConfirmModal: React.FC<Props> = ({
                     </div>
                     <div className="flex flex-wrap items-center justify-between gap-2 text-[11px] font-mono ltr-num">
                       <span>
-                        BUY {lg.count}× {lg.side} @ {lg.priceCents}¢ (Fair: {lg.fairCents.toFixed(1)}¢)
+                        BUY {lg.count}× {lg.side} @ {lg.priceCents}¢
+                        {isPullbackLeg && lg.currentAskCents
+                          ? ` (Ask فعلی: ${lg.currentAskCents}¢)`
+                          : ''}{' '}
+                        (Fair: {lg.fairCents.toFixed(1)}¢)
                       </span>
                       <span>
-                        Fee: ${met.activeFeeDollars.toFixed(2)} | Cost: $
-                        {met.totalCostDollars.toFixed(2)} | Payout: ${met.maxPayoutDollars.toFixed(2)}
+                        {isPullbackLeg ? 'Maker Fee' : 'Fee'}: ${met.activeFeeDollars.toFixed(2)} |{' '}
+                        {isPullbackLeg ? 'Committed' : 'Cost'}: ${met.totalCostDollars.toFixed(2)} | Payout: $
+                        {met.maxPayoutDollars.toFixed(2)}
                       </span>
                     </div>
                     <div className="text-[10px] font-mono text-slate-500 ltr-num flex flex-wrap justify-between gap-1">
@@ -589,9 +611,13 @@ export const KalshiOrderConfirmModal: React.FC<Props> = ({
                           {lg.autoTpCents}¢
                           {effRunnerCnt > 0 ? ` | Runner: ${effRunnerCnt}× → $1.00` : ''}
                         </span>
+                      ) : isPullbackLeg ? (
+                        <span className="text-amber-900 font-bold">
+                          ⏳ Resting Maker · انقضای خودکار {lg.cancelAfterEt || '11:30'} ET · بدون TP
+                        </span>
                       ) : (
                         <span className="text-indigo-800 font-bold">
-                          Runner: {lg.count}× → $1.00 (نگهداری تا تسویه ۱۷:۰۰)
+                          🔒 بدون TP · نگهداری {lg.count}× تا تسویه ۱۷:۰۰ ($0 کارمزد خروج)
                         </span>
                       )}
                     </div>
@@ -600,7 +626,7 @@ export const KalshiOrderConfirmModal: React.FC<Props> = ({
               })}
               <div className="rounded-lg border border-slate-200 bg-white px-3 py-2 flex items-center justify-between text-[11px]">
                 <span className="font-bold text-slate-600">
-                  مجموع کل هزینه سبد هیبرید (با کارمزد کالشی):
+                  مجموع کل بودجه درگیر سبد (پله ۱ + تعهد لیمیت پله ۲ با کارمزد کالشی):
                 </span>
                 <span className="font-mono font-extrabold text-slate-950 ltr-num">
                   $
@@ -612,6 +638,7 @@ export const KalshiOrderConfirmModal: React.FC<Props> = ({
                           fairCents: lg.fairCents,
                           priceCents: lg.priceCents,
                           contracts: lg.count,
+                          isMaker: Boolean(lg.isRestingPullback || lg.role === 'pullback_limit'),
                         }).totalCostDollars,
                       0
                     )

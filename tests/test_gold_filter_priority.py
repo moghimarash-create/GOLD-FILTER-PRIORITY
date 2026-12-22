@@ -5975,10 +5975,10 @@ def _make_phase2_board_controller(
             "strike_type": "greater",
             "floor_strike": k_atm_lo,
             "close_time": close_iso,
-            "yes_bid_dollars": "0.8700",
-            "yes_ask_dollars": "0.8900",
-            "no_bid_dollars": "0.1100",
-            "no_ask_dollars": "0.1300",
+            "yes_bid_dollars": "0.8100",
+            "yes_ask_dollars": "0.9500",
+            "no_bid_dollars": "0.0500",
+            "no_ask_dollars": "0.1900",
             "volume_fp": "1200.00",
             "title": f"Gold above {k_atm_lo:.2f}?",
         }
@@ -5989,10 +5989,10 @@ def _make_phase2_board_controller(
             "strike_type": "greater",
             "floor_strike": k_atm_hi,
             "close_time": close_iso,
-            "yes_bid_dollars": "0.1100",
-            "yes_ask_dollars": "0.1300",
-            "no_bid_dollars": "0.8700",
-            "no_ask_dollars": "0.8900",
+            "yes_bid_dollars": "0.0500",
+            "yes_ask_dollars": "0.1900",
+            "no_bid_dollars": "0.8100",
+            "no_ask_dollars": "0.9500",
             "volume_fp": "1200.00",
             "title": f"Gold above {k_atm_hi:.2f}?",
         }
@@ -7607,7 +7607,7 @@ def test_dual_atm_pullback_v1_symmetric_up_and_down_10usd_gold_step_and_non_cros
     assert plan_fb["legs"][0]["ticker"] == "KXGOLDD-26DEC2317-T3620.00"
     assert plan_fb["legs"][0]["price_cents"] == 39
     assert plan_fb["legs"][1]["ticker"] == "KXGOLDD-26DEC2317-T3610.00"
-    assert plan_fb["legs"][1]["selection_mode"] == "FALLBACK_ADJACENT_ABOVE_78"
+    assert plan_fb["legs"][1]["selection_mode"] == "STRICT_1_BRACKET_ADJACENT"
 
     # Non-crossing clamp when safer strike has tight low Bid (`bid_2 = 44¢, ask_2 = 56¢` -> `min(45, 44-2, 56-3) = 42¢ < 44¢`)
     board_nc = [
@@ -8339,6 +8339,416 @@ def test_dual_atm_pullback_v1_tonight_2026_12_22_existing_record_locked_cycle_co
         assert r_now["cycle"]["timeframes"]["daily"]["action"] == "IDEMPOTENT_SKIP"
         assert sent_live_orders == []
         assert len(c.get("/api/reports/daily").json()["reports"]) == 1
+
+
+def test_dual_atm_pullback_v1_strict_1_bracket_adjacent_picks_t3620_not_t3630() -> None:
+    """
+    Strict 1-Bracket Adjacent Pullback Lock:
+    - When `T3610` NO is at `48¢`, `T3620` NO is at `58¢`, and `T3630` NO is at `68¢` (or even `63¢`),
+      `_select_dual_atm_pullback_pair` MUST pick `T3610` for Leg 1 AND strictly 1-bracket adjacent `T3620`
+      (smallest `strike_2 > strike_1` on DOWN) for Leg 2 — NEVER jumping 2 brackets to `T3630`!
+    - Symmetric UP (`YES`): `T3630` @ `48¢`, `T3620` @ `58¢`, `T3610` @ `68¢` -> Leg 1 `T3630`, Leg 2 `T3620` (largest `strike_2 < strike_1`).
+    - Advances to `T3630` (`ADJACENT_FALLBACK_NEXT_LIQUID`) ONLY when `T3620` has invalid quotes or spread `> 12¢`.
+    """
+    from backend.kalshi_client import KalshiTradingManager
+
+    # 1) Exact prompt scenario (DOWN / Buy NO): T3610 NO=48¢ (YES 52/55 -> NO 45/48), T3620 NO=58¢ (YES 42/45 -> NO 55/58), T3630 NO=68¢ (YES 32/35 -> NO 65/68)
+    board_down_3 = [
+        _make_dual_t_market(ticker="KXGOLDD-26DEC2217-T3610", floor_strike=3610.0, yes_bid_cents=52, yes_ask_cents=55, q_yes=0.16),
+        _make_dual_t_market(ticker="KXGOLDD-26DEC2217-T3620", floor_strike=3620.0, yes_bid_cents=42, yes_ask_cents=45, q_yes=0.12),
+        _make_dual_t_market(ticker="KXGOLDD-26DEC2217-T3630", floor_strike=3630.0, yes_bid_cents=32, yes_ask_cents=35, q_yes=0.08),
+    ]
+    plan_d = KalshiTradingManager._select_dual_atm_pullback_pair(
+        markets=board_down_3,
+        predicted_dir="DOWN",
+        bankroll_usd=1000.0,
+        max_order_usd=50.0,
+        remaining_daily_exposure_usd=200.0,
+        consensus_sizing={"tier": "FULL", "effective_multiplier": 1.0},
+        signal_win_prob=0.84,
+    )
+    assert plan_d["available"] is True
+    assert plan_d["side"] == "NO"
+    assert len(plan_d["legs"]) == 2
+    assert plan_d["legs"][0]["ticker"] == "KXGOLDD-26DEC2217-T3610"
+    assert plan_d["legs"][0]["price_cents"] == 48
+    assert plan_d["legs"][1]["ticker"] == "KXGOLDD-26DEC2217-T3620"
+    assert plan_d["legs"][1]["current_ask_cents"] == 58
+    assert plan_d["legs"][1]["price_cents"] == 45
+    assert plan_d["legs"][1]["selection_mode"] == "STRICT_1_BRACKET_ADJACENT"
+    assert plan_d["legs"][1]["cancel_after_et"] == "11:30"
+    assert plan_d["legs"][1]["hold_to_settlement"] is True
+    assert plan_d["legs"][1]["auto_tp_cents"] is None
+
+    # Even if T3630 NO is right on 63¢ while T3620 NO is 57¢, it MUST still pick 1-bracket adjacent T3620!
+    board_down_63_trap = [
+        _make_dual_t_market(ticker="KXGOLDD-26DEC2217-T3610", floor_strike=3610.0, yes_bid_cents=52, yes_ask_cents=55, q_yes=0.16),
+        _make_dual_t_market(ticker="KXGOLDD-26DEC2217-T3620", floor_strike=3620.0, yes_bid_cents=43, yes_ask_cents=46, q_yes=0.13),
+        _make_dual_t_market(ticker="KXGOLDD-26DEC2217-T3630", floor_strike=3630.0, yes_bid_cents=37, yes_ask_cents=40, q_yes=0.09),
+    ]
+    plan_trap = KalshiTradingManager._select_dual_atm_pullback_pair(
+        markets=board_down_63_trap,
+        predicted_dir="DOWN",
+        bankroll_usd=1000.0,
+        max_order_usd=50.0,
+        remaining_daily_exposure_usd=200.0,
+        consensus_sizing={"tier": "FULL", "effective_multiplier": 1.0},
+        signal_win_prob=0.84,
+    )
+    assert plan_trap["legs"][0]["ticker"] == "KXGOLDD-26DEC2217-T3610"
+    assert plan_trap["legs"][1]["ticker"] == "KXGOLDD-26DEC2217-T3620"
+
+    # 2) Symmetric UP (`YES`): T3630 YES=48¢, T3620 YES=58¢, T3610 YES=68¢ -> Leg 1 T3630, Leg 2 T3620 (NOT T3610!)
+    board_up_3 = [
+        _make_dual_t_market(ticker="KXGOLDD-26DEC2217-T3610", floor_strike=3610.0, yes_bid_cents=65, yes_ask_cents=68, q_yes=0.90),
+        _make_dual_t_market(ticker="KXGOLDD-26DEC2217-T3620", floor_strike=3620.0, yes_bid_cents=55, yes_ask_cents=58, q_yes=0.86),
+        _make_dual_t_market(ticker="KXGOLDD-26DEC2217-T3630", floor_strike=3630.0, yes_bid_cents=45, yes_ask_cents=48, q_yes=0.82),
+    ]
+    plan_u = KalshiTradingManager._select_dual_atm_pullback_pair(
+        markets=board_up_3,
+        predicted_dir="UP",
+        bankroll_usd=1000.0,
+        max_order_usd=50.0,
+        remaining_daily_exposure_usd=200.0,
+        consensus_sizing={"tier": "FULL", "effective_multiplier": 1.0},
+        signal_win_prob=0.82,
+    )
+    assert plan_u["legs"][0]["ticker"] == "KXGOLDD-26DEC2217-T3630"
+    assert plan_u["legs"][1]["ticker"] == "KXGOLDD-26DEC2217-T3620"
+    assert plan_u["legs"][1]["selection_mode"] == "STRICT_1_BRACKET_ADJACENT"
+
+    # 3) Only when T3620 lacks valid liquidity (spread 16¢ > 12¢) does it step to the next adjacent bracket T3630
+    board_illiquid_adj = [
+        _make_dual_t_market(ticker="KXGOLDD-26DEC2217-T3610", floor_strike=3610.0, yes_bid_cents=52, yes_ask_cents=55, q_yes=0.16),
+        _make_dual_t_market(ticker="KXGOLDD-26DEC2217-T3620", floor_strike=3620.0, yes_bid_cents=36, yes_ask_cents=52, q_yes=0.12),
+        _make_dual_t_market(ticker="KXGOLDD-26DEC2217-T3630", floor_strike=3630.0, yes_bid_cents=32, yes_ask_cents=35, q_yes=0.08),
+    ]
+    plan_illiq = KalshiTradingManager._select_dual_atm_pullback_pair(
+        markets=board_illiquid_adj,
+        predicted_dir="DOWN",
+        bankroll_usd=1000.0,
+        max_order_usd=50.0,
+        remaining_daily_exposure_usd=200.0,
+        consensus_sizing={"tier": "FULL", "effective_multiplier": 1.0},
+        signal_win_prob=0.84,
+    )
+    assert plan_illiq["legs"][0]["ticker"] == "KXGOLDD-26DEC2217-T3610"
+    assert plan_illiq["legs"][1]["ticker"] == "KXGOLDD-26DEC2217-T3630"
+    assert plan_illiq["legs"][1]["selection_mode"] == "ADJACENT_FALLBACK_NEXT_LIQUID"
+
+
+def test_dual_atm_pullback_v1_live_moved_resting_order_t3630_to_t3620_sync_and_1130_et_expiry(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """
+    Tonight's Live Moved Order Sync (`T3630 -> T3620` before `11:30 ET` + `11:30 ET` Auto-Expiry):
+    - In `reconcile_open_positions`, when Leg 2 of a `LIVE` record (`KXGOLDD-26DEC2217-T3630`) is `canceled`
+      with `0` fills before `11:30 ET` (both if newly seen as canceled via `fetch_order_status` AND if already
+      marked `leg_status == 'CANCELED'` on a prior tick tonight), AutoPilot sends **ZERO** new orders, reads
+      Kalshi resting buy orders (`status='resting'`, `action='buy'`) on the same `event_ticker` & `side`
+      (excluding Leg 1's `order_id` and `market_ticker`), adopts `50× Buy NO @ 45¢` on `KXGOLDD-26DEC2217-T3620`,
+      keeps `2026-12-22` locked as `CYCLE_COMPLETE`, and automatically cancels `T3620` at `11:30 ET` tomorrow!
+    """
+    import copy as _copy
+    import datetime as _dt
+    from zoneinfo import ZoneInfo as _ZI
+    from cryptography.hazmat.primitives import serialization
+    from cryptography.hazmat.primitives.asymmetric import ed25519
+    from backend.kalshi_client import compute_kalshi_maker_fee_dollars, compute_kalshi_taker_fee_dollars
+
+    ny = _ZI("America/New_York")
+    app = create_app(data_dir=tmp_path / "dual_moved_t3620_sync")
+    km = app.state.kalshi_manager
+    ap = app.state.autopilot
+    ap._scheduler_running = False
+
+    priv = ed25519.Ed25519PrivateKey.generate()
+    pem_str = priv.private_bytes(
+        encoding=serialization.Encoding.PEM,
+        format=serialization.PrivateFormat.PKCS8,
+        encryption_algorithm=serialization.NoEncryption(),
+    ).decode("utf-8")
+    km.save_config_and_test(
+        api_key_id="live-sync-t3620-key",
+        private_key_pem=pem_str,
+        env="prod",
+        max_order_usd=50.0,
+        max_daily_exposure_usd=200.0,
+        test_connection=False,
+    )
+
+    state: Dict[str, Any] = {
+        "posted_orders": [],
+        "canceled_order_ids": [],
+        "t3620_status": "resting",
+        "t3620_remaining": 50,
+        "t3620_filled": 0,
+    }
+
+    def _mock_kalshi_sync(method: str, endpoint_path: str, params=None, json_body=None, authenticated: bool = False, **kwargs):
+        if method == "POST" and "/orders" in endpoint_path:
+            state["posted_orders"].append(json_body)
+            raise AssertionError("Must NEVER submit new orders while adopting manual replacement order!")
+        if method == "GET" and endpoint_path == "/portfolio/balance":
+            return {"balance": 50000, "portfolio_value": 2900}
+        if method == "GET" and endpoint_path == "/portfolio/positions":
+            return {"market_positions": [{"ticker": "KXGOLDD-26DEC2217-T3610", "position_fp": "-60.00"}]}
+        if method == "GET" and endpoint_path == "/portfolio/orders":
+            orders_list = [
+                # Leg 1 ticker order (must be ignored by exclusion rule!)
+                {
+                    "order_id": "oid-leg1-extra",
+                    "ticker": "KXGOLDD-26DEC2217-T3610",
+                    "action": "buy",
+                    "side": "no",
+                    "status": "resting",
+                    "no_price_dollars": "0.4800",
+                    "yes_price_dollars": "0.5200",
+                    "fill_count_fp": "0.00",
+                    "remaining_count_fp": "5.00",
+                },
+            ]
+            if state["t3620_status"] == "resting" and state["t3620_remaining"] > 0:
+                orders_list.append(
+                    {
+                        "order_id": "oid-manual-t3620",
+                        "ticker": "KXGOLDD-26DEC2217-T3620",
+                        "action": "buy",
+                        "side": "no",
+                        "status": "resting",
+                        "no_price_dollars": "0.4500",
+                        "yes_price_dollars": "0.5500",
+                        "fill_count_fp": f"{state['t3620_filled']}.00",
+                        "remaining_count_fp": f"{state['t3620_remaining']}.00",
+                        "initial_count_fp": "50.00",
+                    }
+                )
+            return {"orders": orders_list}
+        if method == "GET" and "oid-old-t3630" in endpoint_path:
+            return {
+                "order": {
+                    "order_id": "oid-old-t3630",
+                    "status": "canceled",
+                    "fill_count_fp": "0.00",
+                    "remaining_count_fp": "0.00",
+                }
+            }
+        if method == "GET" and "oid-manual-t3620" in endpoint_path:
+            return {
+                "order": {
+                    "order_id": "oid-manual-t3620",
+                    "status": state["t3620_status"],
+                    "fill_count_fp": f"{state['t3620_filled']}.00",
+                    "remaining_count_fp": f"{state['t3620_remaining']}.00",
+                    "initial_count_fp": "50.00",
+                }
+            }
+        if method == "DELETE" and "oid-manual-t3620" in endpoint_path:
+            state["canceled_order_ids"].append("oid-manual-t3620")
+            state["t3620_status"] = "canceled"
+            state["t3620_remaining"] = 0
+            return {
+                "order": {
+                    "order_id": "oid-manual-t3620",
+                    "status": "canceled",
+                    "fill_count_fp": "0.00",
+                    "remaining_count_fp": "0.00",
+                }
+            }
+        return {}
+
+    def _mock_pub_mkt(cache_key: str, endpoint_path: str, params=None, force_refresh: bool = False):
+        if endpoint_path.startswith("/markets/"):
+            tkr = endpoint_path.split("/markets/", 1)[1].split("/")[0]
+            if "T3610" in tkr:
+                return {"market": {"ticker": tkr, "status": "open", "strike_type": "greater", "floor_strike": 3610.0, "yes_bid_dollars": "0.5100", "yes_ask_dollars": "0.5300", "no_bid_dollars": "0.4700", "no_ask_dollars": "0.4900"}}
+            if "T3620" in tkr:
+                return {"market": {"ticker": tkr, "status": "open", "strike_type": "greater", "floor_strike": 3620.0, "yes_bid_dollars": "0.4100", "yes_ask_dollars": "0.4300", "no_bid_dollars": "0.5700", "no_ask_dollars": "0.5900"}}
+            if "T3630" in tkr:
+                return {"market": {"ticker": tkr, "status": "open", "strike_type": "greater", "floor_strike": 3630.0, "yes_bid_dollars": "0.3100", "yes_ask_dollars": "0.3300", "no_bid_dollars": "0.6700", "no_ask_dollars": "0.6900"}}
+        return {}
+
+    monkeypatch.setattr(km, "_request_kalshi", _mock_kalshi_sync)
+    monkeypatch.setattr(km, "_cached_public_get", _mock_pub_mkt)
+
+    fee_1 = compute_kalshi_taker_fee_dollars(60, 0.48)
+    cost_1 = round(60 * 0.48 + fee_1, 2)
+    old_comm_2 = round(42 * 0.45 + compute_kalshi_maker_fee_dollars(42, 0.45), 2)
+    expected_new_comm_2 = round(50 * 0.45 + compute_kalshi_maker_fee_dollars(50, 0.45), 2)
+
+    base_20261222_rep = {
+        "report_id": "rep-20261222-live-moved",
+        "idempotency_key": "daily:2026-12-22:KXGOLDD-26DEC2217:LIVE",
+        "strategy_id": "DUAL_ATM_PULLBACK_V1",
+        "tranche_code": "DUAL_V1",
+        "tranche_stage": "CYCLE_COMPLETE",
+        "is_locked_final": True,
+        "created_at_utc": "2026-12-22T01:05:00Z",
+        "created_at_et": "2026-12-21 20:05:00 EST",
+        "updated_at_utc": "2026-12-22T01:05:00Z",
+        "updated_at_et": "2026-12-21 20:05:00 EST",
+        "source": "AUTOPILOT",
+        "execution_mode": "LIVE",
+        "profile_id": "gold",
+        "timeframe": "daily",
+        "target_date": "2026-12-22",
+        "event_ticker": "KXGOLDD-26DEC2217",
+        "series_ticker": "KXGOLDD",
+        "configured_chain_id": "ens_ref3_aligned",
+        "chain_id": "ens_ref3_aligned",
+        "chain_name": "Ensemble Ref3",
+        "is_ensemble": True,
+        "predicted_dir": "DOWN",
+        "recommended_side": "NO",
+        "unique_twins_count": 10,
+        "up_twins": 2,
+        "down_twins": 8,
+        "confidence_pct": 80.0,
+        "base_price": 3612.0,
+        "base_price_source": "kalshi_implied_spot",
+        "implied_spot_price": 3612.0,
+        "consensus_sizing": {"tier": "FULL", "effective_multiplier": 1.0, "barbell_split_label": "60/40"},
+        "member_votes": [],
+        "legs": [
+            {
+                "role": "atm_50",
+                "role_label": "پله ۱ · ATM فوری",
+                "weight_pct": 60,
+                "order_id": "oid-leg1-t3610",
+                "order_status": "FILLED",
+                "cancel_after_et": None,
+                "hold_to_settlement": True,
+                "ticker": "KXGOLDD-26DEC2217-T3610",
+                "strike_display": "> $3,610.00",
+                "strike_type": "greater",
+                "floor_strike": 3610.0,
+                "cap_strike": None,
+                "side": "NO",
+                "raw_contracts": 60,
+                "requested_contracts": 60,
+                "contracts": 60,
+                "filled_contracts": 60,
+                "remaining_contracts": 0,
+                "entry_price_cents": 48,
+                "fair_cents": 82.0,
+                "fee_dollars": fee_1,
+                "total_cost_usd": cost_1,
+                "committed_cost_usd": 0.0,
+                "max_payout_usd": 60.0,
+                "auto_tp_cents": None,
+                "runner_contracts": 60,
+                "current_bid_cents": 47,
+                "exit_fee_usd": 0.0,
+                "unrealized_pnl_usd": -0.60,
+                "realized_pnl_usd": None,
+                "leg_status": "OPEN",
+            },
+            {
+                "role": "pullback_limit",
+                "role_label": "پله ۲ · لیمیت پولبک",
+                "weight_pct": 40,
+                "order_id": "oid-old-t3630",
+                "order_status": "RESTING",
+                "cancel_after_et": "11:30",
+                "hold_to_settlement": True,
+                "ticker": "KXGOLDD-26DEC2217-T3630",
+                "strike_display": "> $3,630.00",
+                "strike_type": "greater",
+                "floor_strike": 3630.0,
+                "cap_strike": None,
+                "side": "NO",
+                "raw_contracts": 42,
+                "requested_contracts": 42,
+                "contracts": 42,
+                "filled_contracts": 0,
+                "remaining_contracts": 42,
+                "entry_price_cents": 45,
+                "fair_cents": 88.0,
+                "fee_dollars": 0.0,
+                "total_cost_usd": 0.0,
+                "committed_cost_usd": old_comm_2,
+                "max_payout_usd": 42.0,
+                "auto_tp_cents": None,
+                "runner_contracts": 42,
+                "current_bid_cents": 67,
+                "exit_fee_usd": 0.0,
+                "unrealized_pnl_usd": 0.0,
+                "realized_pnl_usd": None,
+                "leg_status": "RESTING",
+            },
+        ],
+        "total_contracts": 60,
+        "resting_contracts": 42,
+        "committed_resting_cost_usd": old_comm_2,
+        "total_cost_usd": cost_1,
+        "total_fee_usd": fee_1,
+        "open_exposure_usd": cost_1,
+        "unrealized_pnl_usd": -0.60,
+        "realized_pnl_usd": None,
+        "net_pnl_usd": -0.60,
+        "roi_pct": -2.0,
+        "status": "OPEN",
+        "status_label_fa": "پوزیشن باز",
+        "exit_reason_fa": "",
+        "decision_log": [],
+    }
+
+    with TestClient(app) as c:
+        # Case A: Leg 2 starts as RESTING (`oid-old-t3630`), Kalshi says canceled (0 fills) at 23:20 ET -> adopts `oid-manual-t3620` (50× @ 45¢)!
+        ap._save_reports([_copy.deepcopy(base_20261222_rep)])
+        ap.reconcile_open_positions(
+            now_utc=_dt.datetime(2026, 12, 21, 23, 20, tzinfo=ny).astimezone(_dt.timezone.utc)
+        )
+        rep_a = c.get("/api/reports/daily").json()["reports"][0]
+        assert rep_a["tranche_stage"] == "CYCLE_COMPLETE"
+        assert rep_a["legs"][1]["order_id"] == "oid-manual-t3620"
+        assert rep_a["legs"][1]["ticker"] == "KXGOLDD-26DEC2217-T3620"
+        assert rep_a["legs"][1]["floor_strike"] == 3620.0
+        assert rep_a["legs"][1]["contracts"] == 50
+        assert rep_a["legs"][1]["requested_contracts"] == 50
+        assert rep_a["legs"][1]["remaining_contracts"] == 50
+        assert rep_a["legs"][1]["entry_price_cents"] == 45
+        assert rep_a["legs"][1]["leg_status"] == "RESTING"
+        assert rep_a["legs"][1]["order_status"] == "RESTING"
+        assert rep_a["legs"][1]["cancel_after_et"] == "11:30"
+        assert rep_a["resting_contracts"] == 50
+        assert rep_a["committed_resting_cost_usd"] == pytest.approx(expected_new_comm_2, abs=1e-6)
+        assert state["posted_orders"] == []
+
+        # Case B: Even if an earlier tick tonight ALREADY marked `oid-old-t3630` as `leg_status == 'CANCELED'` (0 fills),
+        # `reconcile_open_positions` before 11:30 ET STILL adopts `oid-manual-t3620` (`T3620`) AND expires it at 11:30 ET tomorrow!
+        precanceled_rep = _copy.deepcopy(base_20261222_rep)
+        precanceled_rep["legs"][1]["leg_status"] = "CANCELED"
+        precanceled_rep["legs"][1]["order_status"] = "CANCELED"
+        precanceled_rep["legs"][1]["contracts"] = 0
+        precanceled_rep["legs"][1]["remaining_contracts"] = 0
+        precanceled_rep["legs"][1]["canceled_contracts"] = 42
+        precanceled_rep["legs"][1]["committed_cost_usd"] = 0.0
+        ap._save_reports([precanceled_rep])
+
+        ap.reconcile_open_positions(
+            now_utc=_dt.datetime(2026, 12, 21, 23, 25, tzinfo=ny).astimezone(_dt.timezone.utc)
+        )
+        rep_b = c.get("/api/reports/daily").json()["reports"][0]
+        assert rep_b["legs"][1]["order_id"] == "oid-manual-t3620"
+        assert rep_b["legs"][1]["ticker"] == "KXGOLDD-26DEC2217-T3620"
+        assert rep_b["legs"][1]["leg_status"] == "RESTING"
+        assert rep_b["legs"][1]["contracts"] == 50
+
+        # Tomorrow at 11:30 ET (`2026-12-22 11:30:00 EST`): automatically cancels `oid-manual-t3620` (`T3620`) with $0.00 cost!
+        ap.reconcile_open_positions(
+            now_utc=_dt.datetime(2026, 12, 22, 11, 30, tzinfo=ny).astimezone(_dt.timezone.utc)
+        )
+        assert state["canceled_order_ids"] == ["oid-manual-t3620"]
+        rep_exp = c.get("/api/reports/daily").json()["reports"][0]
+        assert rep_exp["legs"][1]["leg_status"] == "CANCELED"
+        assert rep_exp["legs"][1]["order_status"] == "CANCELED"
+        assert rep_exp["legs"][1]["contracts"] == 0
+        assert rep_exp["legs"][1]["total_cost_usd"] == 0.0
+        assert rep_exp["resting_contracts"] == 0
+        assert rep_exp["committed_resting_cost_usd"] == 0.0
+        assert rep_exp["tranche_stage"] == "CYCLE_COMPLETE"
+
 
 
 

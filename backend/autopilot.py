@@ -1074,6 +1074,7 @@ class AutoPilotScheduler:
                 return {"checked_open_reports": 0, "updated_reports": 0, "closed_now": 0}
 
             live_resting_ids: Optional[set[str]] = None
+            live_resting_orders_cache: Optional[List[Dict[str, Any]]] = None
             live_positions_by_ticker: Dict[str, Dict[str, Any]] = {}
 
             checked_open = 0
@@ -1101,20 +1102,203 @@ class AutoPilotScheduler:
                             gold_series_prefixes=prefixes,
                         )
                         if pf.get("connected") and not pf.get("live_error"):
+                            live_resting_orders_cache = list(pf.get("resting_orders") or [])
                             live_resting_ids = {
-                                str(o.get("order_id")) for o in (pf.get("resting_orders") or []) if o.get("order_id")
+                                str(o.get("order_id")) for o in live_resting_orders_cache if o.get("order_id")
                             }
                             live_positions_by_ticker = {
                                 str(p.get("ticker")): p for p in (pf.get("positions") or []) if p.get("ticker")
                             }
                         else:
                             live_resting_ids = set()
+                            live_resting_orders_cache = []
                     except Exception:
                         live_resting_ids = set()
+                        live_resting_orders_cache = []
+
+                def _is_before_leg_cancel_cutoff(cancel_et_val: str) -> bool:
+                    if not cancel_et_val or not t_date:
+                        return False
+                    try:
+                        _, exp_m = _parse_hhmm_minutes(cancel_et_val, "cancel_after_et")
+                        td_d = datetime.date.fromisoformat(t_date)
+                        c_dt = datetime.datetime(
+                            td_d.year,
+                            td_d.month,
+                            td_d.day,
+                            exp_m // 60,
+                            exp_m % 60,
+                            0,
+                            tzinfo=NY_TZ,
+                        )
+                        return now_et_dt < c_dt
+                    except Exception:
+                        return False
+
+                def _try_adopt_live_replacement_pullback_order(
+                    lg_item: Dict[str, Any],
+                    side_str: str,
+                    cancel_et_val: str,
+                    force_fresh: bool = False,
+                ) -> bool:
+                    nonlocal live_resting_orders_cache
+                    rep_ev_tkr = str(rep.get("event_ticker") or "").strip().upper()
+                    if not rep_ev_tkr and legs:
+                        t0 = str(legs[0].get("ticker") or "").strip()
+                        if "-" in t0:
+                            rep_ev_tkr = t0.rsplit("-", 1)[0].upper()
+                    if not rep_ev_tkr:
+                        return False
+
+                    old_oid = str(lg_item.get("order_id") or "").strip()
+                    old_tkr = str(lg_item.get("ticker") or "").strip()
+                    excl_oids: set[str] = {old_oid} if old_oid else set()
+                    excl_tkrs: set[str] = set()
+                    leg1_strike_ref: Optional[float] = None
+
+                    for other_lg in legs:
+                        if other_lg is lg_item:
+                            continue
+                        for ok_k in ("order_id", "maker_order_id", "taker_order_id"):
+                            ov = str(other_lg.get(ok_k) or "").strip()
+                            if ov:
+                                excl_oids.add(ov)
+                        ot = str(other_lg.get("ticker") or "").strip().upper()
+                        if ot:
+                            excl_tkrs.add(ot)
+                        if leg1_strike_ref is None and other_lg.get("floor_strike") is not None:
+                            leg1_strike_ref = _clean_opt_num(other_lg.get("floor_strike"), 2)
+                        elif leg1_strike_ref is None and ot:
+                            m_ot = re.search(r"-T(\d+(?:\.\d+)?)$", ot)
+                            if m_ot:
+                                leg1_strike_ref = round(float(m_ot.group(1)), 2)
+
+                    cands = self.kalshi_manager.find_live_resting_buy_orders_for_event(
+                        event_ticker=rep_ev_tkr,
+                        side=side_str,
+                        exclude_order_ids=excl_oids,
+                        exclude_tickers=excl_tkrs,
+                        preloaded_resting_orders=(None if force_fresh else live_resting_orders_cache),
+                    )
+                    if not cands:
+                        return False
+
+                    is_yes_side = side_str == "YES"
+
+                    def _repl_sort_key(co: Dict[str, Any]) -> Tuple[int, float, int]:
+                        ck = co.get("strike_val")
+                        rem_v = int(co.get("remaining_count") or 0)
+                        if leg1_strike_ref is not None and ck is not None:
+                            is_safer = (ck < leg1_strike_ref - 1e-9) if is_yes_side else (ck > leg1_strike_ref + 1e-9)
+                            return (0 if is_safer else 1, round(abs(ck - leg1_strike_ref), 4), -rem_v)
+                        return (0, 0.0, -rem_v)
+
+                    cands.sort(key=_repl_sort_key)
+                    chosen = cands[0]
+
+                    new_oid = str(chosen["order_id"]).strip()
+                    new_tkr = str(chosen["ticker"]).strip()
+                    new_rem = max(1, int(chosen.get("remaining_count") or 0))
+                    new_fill = max(0, int(chosen.get("fill_count") or 0))
+                    new_total = max(new_rem + new_fill, int(chosen.get("initial_count") or 0))
+                    new_lim_c = max(1, min(99, int(round(float(chosen["price_cents"])))))
+
+                    new_st_type = "greater"
+                    new_fl_val: Optional[float] = chosen.get("strike_val")
+                    new_cp_val: Optional[float] = None
+                    new_st_disp = f"> ${new_fl_val:,.2f}" if new_fl_val is not None else new_tkr
+                    new_bid: Optional[float] = None
+                    try:
+                        m_r = self.kalshi_manager._cached_public_get(
+                            cache_key=f"mkt_single:{new_tkr}",
+                            endpoint_path=f"/markets/{new_tkr}",
+                            force_refresh=True,
+                        )
+                        m_o = m_r.get("market") if isinstance(m_r.get("market"), dict) else m_r
+                        if isinstance(m_o, dict) and m_o:
+                            s_p = new_tkr.split("-", 1)[0] if "-" in new_tkr else ""
+                            nm_new = self.kalshi_manager._normalize_market_dict(m_o, series_ticker=s_p)
+                            new_st_type = str(nm_new.get("strike_type") or "greater")
+                            if nm_new.get("floor_strike") is not None:
+                                new_fl_val = _clean_opt_num(nm_new.get("floor_strike"), 2)
+                            new_cp_val = _clean_opt_num(nm_new.get("cap_strike"), 2)
+                            if nm_new.get("strike_display"):
+                                new_st_disp = str(nm_new["strike_display"])
+                            new_bid = (
+                                nm_new.get("yes_bid_cents") if is_yes_side else nm_new.get("no_bid_cents")
+                            )
+                    except Exception:
+                        pass
+
+                    p_d_new = round(new_lim_c / 100.0, 4)
+                    f_fill_new = round(compute_kalshi_maker_fee_dollars(new_fill, p_d_new), 2) if new_fill > 0 else 0.0
+                    c_fill_new = round(new_fill * p_d_new + f_fill_new, 2) if new_fill > 0 else 0.0
+                    c_rem_new = round(
+                        new_rem * p_d_new + compute_kalshi_maker_fee_dollars(new_rem, p_d_new),
+                        2,
+                    )
+                    new_ord_st = "PARTIAL" if new_fill > 0 else "RESTING"
+                    new_leg_st = "PARTIAL" if new_fill > 0 else "RESTING"
+                    disp_cnt_new = new_fill if new_fill > 0 else new_total
+                    eff_exp_et = cancel_et_val or DUAL_P2_CANCEL_AFTER_ET
+                    w_pct = int(lg_item.get("weight_pct") or 40)
+
+                    lg_item["order_id"] = new_oid
+                    lg_item["ticker"] = new_tkr
+                    lg_item["strike_type"] = new_st_type
+                    lg_item["floor_strike"] = new_fl_val
+                    lg_item["cap_strike"] = new_cp_val
+                    lg_item["strike_display"] = new_st_disp
+                    lg_item["raw_contracts"] = new_total
+                    lg_item["requested_contracts"] = new_total
+                    lg_item["contracts"] = disp_cnt_new
+                    lg_item["filled_contracts"] = new_fill
+                    lg_item["maker_filled_contracts"] = new_fill
+                    lg_item["taker_filled_contracts"] = 0
+                    lg_item["remaining_contracts"] = new_rem
+                    lg_item["canceled_contracts"] = 0
+                    lg_item["runner_contracts"] = disp_cnt_new
+                    lg_item["entry_price_cents"] = new_lim_c
+                    lg_item["fee_dollars"] = f_fill_new
+                    lg_item["total_cost_usd"] = c_fill_new
+                    lg_item["committed_cost_usd"] = c_rem_new
+                    lg_item["max_payout_usd"] = round(float(disp_cnt_new), 2)
+                    lg_item["auto_tp_cents"] = None
+                    lg_item["tp_sell_contracts"] = 0
+                    lg_item["freeroll_sell_count"] = 0
+                    lg_item["hold_to_settlement"] = True
+                    lg_item["cancel_after_et"] = eff_exp_et
+                    lg_item["payout_usd"] = None
+                    lg_item["realized_pnl_usd"] = None
+                    lg_item["unrealized_pnl_usd"] = (
+                        round(new_fill * (float(new_bid) / 100.0) - c_fill_new, 2)
+                        if (new_fill > 0 and new_bid is not None)
+                        else 0.0
+                    )
+                    if new_bid is not None:
+                        lg_item["current_bid_cents"] = _clean_num(new_bid, 0.0, 2)
+                    lg_item["exited_at"] = None
+                    lg_item["order_status"] = new_ord_st
+                    lg_item["leg_status"] = new_leg_st
+                    lg_item["role_label"] = (
+                        f"پله ۲ · لیمیت پولبک امن ({w_pct}% · Limit {new_lim_c}¢ · انقضا {eff_exp_et} ET · بدون TP)"
+                    )
+                    lg_item["bucket_label"] = f"Pullback Limit {new_lim_c}¢ ({new_tkr})"
+                    lg_item["order_status_label"] = _format_leg2_pullback_status_label(lg_item)
+
+                    rep["tranche_stage"] = "CYCLE_COMPLETE"
+                    rep["is_locked_final"] = True
+                    rep.setdefault("decision_log", []).append(
+                        f"[{now_et_str}] همگام‌سازی خودکار سفارش جابه‌جاشده پله ۲ پیش از {eff_exp_et} ET: "
+                        f"سفارش لغوشده قبلی ({old_tkr} · {old_oid}) با سفارش استراحت‌کننده فعال کالشی "
+                        f"({new_total}× Buy {side_str} {new_tkr} @ {new_lim_c}¢ · {new_oid}) جایگزین شد "
+                        f"(انقضای خودکار {eff_exp_et} ET فعال)."
+                    )
+                    return True
 
                 for lg in legs:
                     l_status = str(lg.get("leg_status") or "OPEN").upper()
-                    if l_status in ("TP_HIT", "SETTLED_WIN", "SETTLED_LOSS", "CANCELED"):
+                    if l_status in ("TP_HIT", "SETTLED_WIN", "SETTLED_LOSS"):
                         continue
 
                     tkr = str(lg.get("ticker") or "").strip()
@@ -1122,6 +1306,25 @@ class AutoPilotScheduler:
                     is_pullback_leg = bool(
                         lg.get("cancel_after_et") or str(lg.get("role") or "").lower() == "pullback_limit"
                     )
+                    if l_status == "CANCELED":
+                        cancel_et_pre = str(lg.get("cancel_after_et") or DUAL_P2_CANCEL_AFTER_ET).strip()
+                        pre_settled = bool(t_date and t_date in settled_map and settled_map[t_date] > 0)
+                        if (
+                            exec_mode == "LIVE"
+                            and is_pullback_leg
+                            and int(lg.get("filled_contracts") or 0) == 0
+                            and not pre_settled
+                            and _is_before_leg_cancel_cutoff(cancel_et_pre)
+                        ):
+                            if _try_adopt_live_replacement_pullback_order(
+                                lg,
+                                side_str=side,
+                                cancel_et_val=cancel_et_pre,
+                                force_fresh=False,
+                            ):
+                                rep_changed = True
+                        continue
+
                     ord_status = str(
                         lg.get("order_status")
                         or ("RESTING" if l_status == "RESTING" else ("PARTIAL" if l_status == "PARTIAL" else "FILLED"))
@@ -1281,6 +1484,15 @@ class AutoPilotScheduler:
                                     elif live_fill == 0 and (
                                         st_low in ("canceled", "cancelled") or (live_rem == 0 and st_low != "")
                                     ):
+                                        if not is_past_cancel_after and not market_settled_now:
+                                            if _try_adopt_live_replacement_pullback_order(
+                                                lg,
+                                                side_str=side,
+                                                cancel_et_val=cancel_et_str,
+                                                force_fresh=True,
+                                            ):
+                                                rep_changed = True
+                                                continue
                                         lg["requested_contracts"] = req_cnt
                                         lg["filled_contracts"] = 0
                                         lg["remaining_contracts"] = 0

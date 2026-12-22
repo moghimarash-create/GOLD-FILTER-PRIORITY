@@ -2890,10 +2890,38 @@ class KalshiTradingManager:
         strike_1 = pick_1["strike_val"]
         ask_1 = pick_1["ask_int"]
 
-        # 3) Position 2 (`Leg 2 - PULLBACK_LIMIT`): symmetric safer behind-strike (`strike_2 < strike_1` UP, `strike_2 > strike_1` DOWN)
+        # 3) Position 2 (`Leg 2 - PULLBACK_LIMIT`): Strict 1-Bracket Adjacent Safer Behind-Strike
+        #    - DOWN (`NO`): smallest valid `strike_2 > strike_1` (1st strike immediately above `strike_1`)
+        #    - UP (`YES`):  largest valid `strike_2 < strike_1` (1st strike immediately below `strike_1`)
+        #    - Advances to the next adjacent bracket ONLY if the 1st adjacent bracket lacks valid quotes,
+        #      has spread > `max_spread_cents` (12¢), `side_ask_2 <= side_ask_1`, or fails Non-Crossing Guard.
+        target_limit_cents = (
+            DUAL_P2_LIMIT_2OF3_CENTS if (cs_enabled and tier == "CAUTIOUS") else DUAL_P2_LIMIT_3OF3_CENTS
+        )
+        limit_2_cents = target_limit_cents
         pick_2: Optional[Dict[str, Any]] = None
         p2_selection_mode = "NONE"
+
         if not (cs_enabled and tier == "CONTRARIAN"):
+            raw_safer_strikes: List[float] = []
+            for raw_m in markets or []:
+                if not isinstance(raw_m, dict) or not is_directional_threshold_market(raw_m):
+                    continue
+                k_r = raw_m.get("floor_strike") if raw_m.get("floor_strike") is not None else raw_m.get("sort_strike")
+                if k_r is None:
+                    m_t = re.search(r"-T(\d+(?:\.\d+)?)$", str(raw_m.get("ticker") or "").strip().upper())
+                    if m_t:
+                        k_r = float(m_t.group(1))
+                try:
+                    kv = round(float(k_r), 2) if k_r is not None else 0.0
+                except (TypeError, ValueError):
+                    kv = 0.0
+                if kv > 0.0 and ((kv < strike_1 - 1e-9) if is_up else (kv > strike_1 + 1e-9)):
+                    raw_safer_strikes.append(kv)
+            nearest_raw_safer_k: Optional[float] = (
+                (max(raw_safer_strikes) if is_up else min(raw_safer_strikes)) if raw_safer_strikes else None
+            )
+
             safer_pool = [
                 c
                 for c in valid_t_pool
@@ -2902,58 +2930,35 @@ class KalshiTradingManager:
                 and c["ask_int"] > ask_1
                 and c["bid_int"] > DUAL_P2_LIMIT_MIN_CENTS
             ]
-            safer_56_78 = [
-                c
-                for c in safer_pool
-                if DUAL_P2_PRIMARY_MIN_ASK_CENTS <= c["ask_int"] <= DUAL_P2_PRIMARY_MAX_ASK_CENTS
-            ]
-            safer_above_78 = [c for c in safer_pool if c["ask_int"] > DUAL_P2_PRIMARY_MAX_ASK_CENTS]
-
-            if safer_56_78:
-                pick_2 = min(
-                    safer_56_78,
-                    key=lambda c: (
-                        round(abs(c["ask_f"] - float(DUAL_P2_TARGET_CURRENT_ASK_CENTS)), 6),
-                        round(abs(c["strike_val"] - strike_1), 4),
-                        round(c["spread_f"], 4),
-                    ),
-                )
-                p2_selection_mode = "PRIMARY_56_78_NEAR_63"
-            elif safer_above_78:
-                pick_2 = min(
-                    safer_above_78,
-                    key=lambda c: (
-                        round(abs(c["strike_val"] - strike_1), 4),
-                        round(c["spread_f"], 4),
-                    ),
-                )
-                p2_selection_mode = "FALLBACK_ADJACENT_ABOVE_78"
-            elif safer_pool:
-                pick_2 = min(
-                    safer_pool,
-                    key=lambda c: (
-                        round(abs(c["ask_f"] - float(DUAL_P2_TARGET_CURRENT_ASK_CENTS)), 6),
-                        round(abs(c["strike_val"] - strike_1), 4),
-                    ),
-                )
-                p2_selection_mode = "FALLBACK_SAFER_BELOW_56"
-
-        # 4) Non-Crossing Resting Limit Guard (`limit_2_cents = clamp(min(target, bid_2 - 2, ask_2 - 3), 35, 48)`)
-        target_limit_cents = (
-            DUAL_P2_LIMIT_2OF3_CENTS if (cs_enabled and tier == "CAUTIOUS") else DUAL_P2_LIMIT_3OF3_CENTS
-        )
-        limit_2_cents = target_limit_cents
-        if pick_2 is not None:
-            raw_lim_2 = min(
-                int(target_limit_cents),
-                int(pick_2["bid_int"]) - 2,
-                int(pick_2["ask_int"]) - 3,
+            safer_sorted = sorted(
+                safer_pool,
+                key=lambda c: (
+                    -c["strike_val"] if is_up else c["strike_val"],
+                    round(c["spread_f"], 4),
+                ),
             )
-            limit_2_cents = max(DUAL_P2_LIMIT_MIN_CENTS, min(DUAL_P2_LIMIT_MAX_CENTS, raw_lim_2))
-            if limit_2_cents >= int(pick_2["bid_int"]):
-                # Extra hard non-crossing guarantee: never cross or touch current Bid
-                pick_2 = None
-                p2_selection_mode = "NONE"
+
+            # 4) Non-Crossing Resting Limit Guard (`limit_2_cents = clamp(min(target, bid_2 - 2, ask_2 - 3), 35, 48)`)
+            for idx_adj, cand_2 in enumerate(safer_sorted):
+                raw_lim_2 = min(
+                    int(target_limit_cents),
+                    int(cand_2["bid_int"]) - 2,
+                    int(cand_2["ask_int"]) - 3,
+                )
+                cand_lim_2 = max(DUAL_P2_LIMIT_MIN_CENTS, min(DUAL_P2_LIMIT_MAX_CENTS, raw_lim_2))
+                if cand_lim_2 < int(cand_2["bid_int"]):
+                    pick_2 = cand_2
+                    limit_2_cents = cand_lim_2
+                    skipped_first_raw = (
+                        nearest_raw_safer_k is not None
+                        and abs(cand_2["strike_val"] - nearest_raw_safer_k) > 1e-6
+                    )
+                    p2_selection_mode = (
+                        "ADJACENT_FALLBACK_NEXT_LIQUID"
+                        if (idx_adj > 0 or skipped_first_raw)
+                        else "STRICT_1_BRACKET_ADJACENT"
+                    )
+                    break
 
         # 5) Exact Mathematical Sizing (`B_eff`, `c2`, `w1`, `w2`, `N1`, `N2`)
         q_sig = float(
@@ -3962,35 +3967,8 @@ class KalshiTradingManager:
                     authenticated=True,
                 )
                 for od in ord_raw.get("orders") or []:
-                    tkr = str(od.get("ticker") or "")
-                    yes_p = parse_kalshi_price_to_cents(od, "yes_price_dollars", "yes_price")
-                    no_p = parse_kalshi_price_to_cents(od, "no_price_dollars", "no_price")
-                    rem_cnt = parse_fp_number(od, "remaining_count_fp", "remaining_count")
-                    fill_cnt = parse_fp_number(od, "fill_count_fp", "fill_count")
-                    init_cnt = parse_fp_number(od, "initial_count_fp", "initial_count") or (
-                        rem_cnt + fill_cnt
-                    )
-                    side_str = str(od.get("outcome_side") or od.get("side") or "yes").upper()
-                    act_str = str(od.get("action") or "buy").lower()
-                    disp_price = yes_p if side_str == "YES" else (no_p if no_p is not None else (100.0 - (yes_p or 0.0)))
-                    resting_orders.append(
-                        {
-                            "order_id": str(od.get("order_id") or ""),
-                            "client_order_id": str(od.get("client_order_id") or ""),
-                            "ticker": tkr,
-                            "side": side_str,
-                            "action": act_str,
-                            "book_side": str(od.get("book_side") or ""),
-                            "price_cents": disp_price,
-                            "yes_price_cents": yes_p,
-                            "no_price_cents": no_p,
-                            "remaining_count": int(round(rem_cnt)),
-                            "fill_count": int(round(fill_cnt)),
-                            "initial_count": int(round(init_cnt)),
-                            "status": str(od.get("status") or "resting"),
-                            "created_time": od.get("created_time"),
-                        }
-                    )
+                    if isinstance(od, dict):
+                        resting_orders.append(self._normalize_resting_order_dict(od))
             except Exception as exc:
                 live_error = str(exc)
 
@@ -4005,6 +3983,173 @@ class KalshiTradingManager:
             "paper_summary": paper_summary,
             "paper_trades": paper_trades[:100],
         }
+
+    @staticmethod
+    def _normalize_resting_order_dict(od: Dict[str, Any]) -> Dict[str, Any]:
+        """
+        Normalize a Kalshi Trade API v2 resting order from either `/portfolio/orders`
+        (`side='yes'|'no'`, `action='buy'|'sell'`, `yes_price_dollars`/`no_price_dollars`/`price_dollars`)
+        or `/portfolio/events/orders` YES-basis schema (`side='bid'|'ask'`, `price='0.5500'`).
+        """
+        tkr = str(od.get("ticker") or "").strip()
+        ev_tkr = str(
+            od.get("event_ticker") or (tkr.rsplit("-", 1)[0] if "-" in tkr else "")
+        ).strip()
+        yes_p = parse_kalshi_price_to_cents(od, "yes_price_dollars", "yes_price")
+        no_p = parse_kalshi_price_to_cents(od, "no_price_dollars", "no_price")
+
+        gen_p: Optional[float] = parse_kalshi_price_to_cents(
+            od,
+            "price_dollars",
+            "price_cents",
+            extra_dollars_keys=("limit_price_dollars",),
+            extra_cents_keys=("limit_price",),
+        )
+        if gen_p is None and od.get("price") is not None and str(od.get("price")).strip() != "":
+            try:
+                raw_pf = float(od["price"])
+                if not math.isnan(raw_pf) and not math.isinf(raw_pf) and raw_pf > 0.0:
+                    gen_p = round(raw_pf * 100.0, 2) if raw_pf < 1.0 else round(raw_pf, 2)
+            except (TypeError, ValueError):
+                gen_p = None
+
+        act_raw = str(od.get("action") or "").strip().lower()
+        reduce_only = bool(od.get("reduce_only"))
+        out_raw = str(od.get("outcome_side") or "").strip().upper()
+        side_raw = str(od.get("side") or "").strip().upper()
+        book_raw = str(od.get("book_side") or "").strip().lower()
+
+        price_is_yes_basis = False
+        if out_raw in ("YES", "NO"):
+            side_str = out_raw
+            act_str = act_raw if act_raw in ("buy", "sell") else ("sell" if reduce_only else "buy")
+        elif side_raw in ("YES", "NO"):
+            side_str = side_raw
+            act_str = act_raw if act_raw in ("buy", "sell") else ("sell" if reduce_only else "buy")
+        elif side_raw in ("BID", "ASK") or book_raw in ("bid", "ask"):
+            b_side = side_raw.lower() if side_raw in ("BID", "ASK") else book_raw
+            act_str = act_raw if act_raw in ("buy", "sell") else ("sell" if reduce_only else "buy")
+            price_is_yes_basis = True
+            if act_str == "buy":
+                side_str = "YES" if b_side == "bid" else "NO"
+            else:
+                side_str = "YES" if b_side == "ask" else "NO"
+        else:
+            side_str = "YES"
+            act_str = act_raw or "buy"
+
+        disp_price: Optional[float] = None
+        if side_str == "YES":
+            if yes_p is not None and 1.0 <= yes_p <= 99.0:
+                disp_price = yes_p
+            elif no_p is not None and 1.0 <= no_p <= 99.0:
+                disp_price = round(100.0 - no_p, 2)
+            elif gen_p is not None and 1.0 <= gen_p <= 99.0:
+                disp_price = gen_p
+        else:
+            if no_p is not None and 1.0 <= no_p <= 99.0:
+                disp_price = no_p
+            elif yes_p is not None and 1.0 <= yes_p <= 99.0:
+                disp_price = round(100.0 - yes_p, 2)
+            elif gen_p is not None and 1.0 <= gen_p <= 99.0:
+                disp_price = round(100.0 - gen_p, 2) if price_is_yes_basis else gen_p
+
+        rem_cnt = parse_fp_number(od, "remaining_count_fp", "remaining_count")
+        fill_cnt = parse_fp_number(od, "fill_count_fp", "fill_count")
+        init_cnt = (
+            parse_fp_number(od, "initial_count_fp", "initial_count")
+            or parse_fp_number(od, "count_fp", "count")
+            or (rem_cnt + fill_cnt)
+        )
+        return {
+            "order_id": str(od.get("order_id") or "").strip(),
+            "client_order_id": str(od.get("client_order_id") or "").strip(),
+            "ticker": tkr,
+            "event_ticker": ev_tkr,
+            "side": side_str,
+            "action": act_str,
+            "book_side": book_raw or (side_raw.lower() if side_raw in ("BID", "ASK") else ""),
+            "price_cents": disp_price,
+            "yes_price_cents": yes_p,
+            "no_price_cents": no_p,
+            "remaining_count": max(0, int(round(rem_cnt))),
+            "fill_count": max(0, int(round(fill_cnt))),
+            "initial_count": max(0, int(round(init_cnt))),
+            "status": str(od.get("status") or "resting").strip().lower(),
+            "created_time": od.get("created_time"),
+        }
+
+    def find_live_resting_buy_orders_for_event(
+        self,
+        event_ticker: str,
+        side: str,
+        exclude_order_ids: Optional[set[str]] = None,
+        exclude_tickers: Optional[set[str]] = None,
+        preloaded_resting_orders: Optional[List[Dict[str, Any]]] = None,
+    ) -> List[Dict[str, Any]]:
+        """
+        Read active Kalshi resting `buy` orders (`status="resting"`, `action="buy"`) on the same
+        `event_ticker` and `side` (`YES`/`NO`), excluding Leg 1's `order_id` and `market_ticker`.
+        Never submits or modifies any orders (strictly read-only).
+        """
+        clean_ev = (event_ticker or "").strip().upper()
+        clean_side = (side or "YES").strip().upper()
+        if not clean_ev or clean_side not in ("YES", "NO"):
+            return []
+        excl_oids = {str(x).strip() for x in (exclude_order_ids or set()) if str(x).strip()}
+        excl_tkrs = {str(x).strip().upper() for x in (exclude_tickers or set()) if str(x).strip()}
+
+        if preloaded_resting_orders is not None:
+            norm_orders = [
+                o if ("remaining_count" in o and "event_ticker" in o) else self._normalize_resting_order_dict(o)
+                for o in preloaded_resting_orders
+                if isinstance(o, dict)
+            ]
+        else:
+            try:
+                ord_raw = self._request_kalshi(
+                    method="GET",
+                    endpoint_path="/portfolio/orders",
+                    params={"status": "resting", "limit": 100},
+                    authenticated=True,
+                )
+                norm_orders = [
+                    self._normalize_resting_order_dict(od)
+                    for od in (ord_raw.get("orders") or [])
+                    if isinstance(od, dict)
+                ]
+            except Exception:
+                return []
+
+        matches: List[Dict[str, Any]] = []
+        for no_item in norm_orders:
+            oid = str(no_item.get("order_id") or "").strip()
+            tkr = str(no_item.get("ticker") or "").strip()
+            tkr_up = tkr.upper()
+            ev_up = str(no_item.get("event_ticker") or "").strip().upper()
+            if not oid or not tkr:
+                continue
+            if oid in excl_oids or tkr_up in excl_tkrs:
+                continue
+            if str(no_item.get("status") or "resting").lower() != "resting":
+                continue
+            if str(no_item.get("action") or "").lower() != "buy":
+                continue
+            if str(no_item.get("side") or "").upper() != clean_side:
+                continue
+            if int(no_item.get("remaining_count") or 0) < 1:
+                continue
+            if not (ev_up == clean_ev or tkr_up.startswith(clean_ev + "-")):
+                continue
+            if not is_directional_threshold_market({"ticker": tkr, "strike_type": "greater"}):
+                continue
+            p_c = no_item.get("price_cents")
+            if p_c is None or not (1.0 <= float(p_c) <= 99.0):
+                continue
+            m_k = re.search(r"-T(\d+(?:\.\d+)?)$", tkr_up)
+            strike_val = round(float(m_k.group(1)), 2) if m_k else None
+            matches.append({**no_item, "strike_val": strike_val})
+        return matches
 
     # ---- Order Execution (Dry-Run First Safety Lock + Live V2 Order + Maker-First + Free-Roll Auto-TP + Cancel) ----
     @staticmethod

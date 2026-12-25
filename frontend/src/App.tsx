@@ -23,6 +23,7 @@ import {
   KalshiScalingMode,
   ManualDayResponse,
   ManualFilterInput,
+  PriceSyncStatus,
   PriorityChain,
   TimeframeMode,
   WeeklyScheduleResponse,
@@ -87,8 +88,10 @@ export const App: React.FC = () => {
   const [includePending52, setIncludePending52] = useState<boolean>(true);
   const [weeklyData, setWeeklyData] = useState<WeeklyScheduleResponse | null>(null);
 
-  // Sync / Upload / Settings / Auth Lock / AutoPilot Header Badge states
+  // Sync / Price Sync / Upload / Settings / Auth Lock / AutoPilot Header Badge states
   const [isSyncing, setIsSyncing] = useState(false);
+  const [isSyncingPrices, setIsSyncingPrices] = useState(false);
+  const [priceSync, setPriceSync] = useState<PriceSyncStatus | null>(null);
   const [isUploading, setIsUploading] = useState(false);
   const [isDownloading, setIsDownloading] = useState(false);
   const [settingsOpen, setSettingsOpen] = useState(false);
@@ -120,6 +123,9 @@ export const App: React.FC = () => {
         executionMode: st.config?.execution_mode || 'DRY_RUN',
         openPositionsCount: Number(st.open_positions_count || 0),
       });
+      if (st.price_sync) {
+        setPriceSync(st.price_sync);
+      }
     } catch {
       // Non-fatal badge poll
     }
@@ -210,6 +216,12 @@ export const App: React.FC = () => {
           executionMode: apRes.config?.execution_mode || 'DRY_RUN',
           openPositionsCount: Number(apRes.open_positions_count || 0),
         });
+        if (apRes.price_sync) {
+          setPriceSync(apRes.price_sync);
+        }
+      }
+      if (profRes.price_sync) {
+        setPriceSync(profRes.price_sync);
       }
       setAllColumns(schemaRes.columns);
       setProfiles(profRes.profiles);
@@ -453,6 +465,9 @@ export const App: React.FC = () => {
     try {
       const res = await api.syncDataset(activeProfileId);
       setAudit(res.audit);
+      if (res.price_sync) {
+        setPriceSync(res.price_sync);
+      }
       notify(res.message);
       refreshManual();
       refreshAuto();
@@ -461,6 +476,27 @@ export const App: React.FC = () => {
       notify(err instanceof Error ? err.message : 'خطا در به‌روزرسانی از شیت‌ها', true);
     } finally {
       setIsSyncing(false);
+    }
+  };
+
+  const handleSyncPrices = async () => {
+    setIsSyncingPrices(true);
+    try {
+      const res = await api.syncGoldPrices({ profile_id: activeProfileId, force: true });
+      if (res.audit) {
+        setAudit(res.audit);
+      }
+      if (res.price_sync) {
+        setPriceSync(res.price_sync);
+      }
+      notify(res.message);
+      refreshManual();
+      refreshAuto();
+      refreshWeekly();
+    } catch (err: unknown) {
+      notify(err instanceof Error ? err.message : 'خطا در تسویه قیمت ۱۷:۰۰ نیویورک طلا', true);
+    } finally {
+      setIsSyncingPrices(false);
     }
   };
 
@@ -642,6 +678,9 @@ export const App: React.FC = () => {
           }}
           onSync={handleSync}
           isSyncing={isSyncing}
+          onSyncPrices={handleSyncPrices}
+          isSyncingPrices={isSyncingPrices}
+          priceSync={priceSync}
           onUploadFile={handleUploadFile}
           isUploading={isUploading}
           onOpenSettings={() => setSettingsOpen(true)}
@@ -756,6 +795,13 @@ export const App: React.FC = () => {
               onChangeScalingMode={setKalshiScalingMode}
               strikeStep={kalshiStrikeStep}
               onChangeStrikeStep={setKalshiStrikeStep}
+              priceSync={priceSync}
+              onBudgetsSaved={() => {
+                refreshAutoPilotBadge();
+                refreshAuto();
+                refreshManual();
+              }}
+              onNotify={notify}
             />
           )}
 

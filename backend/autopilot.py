@@ -46,7 +46,10 @@ from .kalshi_client import (
     compute_strategy4_exit_plan,
     evaluate_strike_on_twins,
     extract_ny_settlement_date_and_time,
+    is_forbidden_foreign_client_order_id,
+    is_gold_series_ticker,
 )
+from .price_sync import AUTO_PRICE_SYNC_SLOTS_ET, GoldPriceSyncManager
 from .smart_narrowing import SmartNarrowingEngine
 from .storage import StorageManager
 
@@ -116,7 +119,7 @@ DEFAULT_AUTOPILOT_CONFIG: Dict[str, Any] = {
     "enabled": False,
     "execution_mode": "DRY_RUN",
     "daily_enabled": True,
-    "weekly_enabled": False,
+    "weekly_enabled": True,
     "daily_chain_id": "ens_ref3_aligned",
     "weekly_chain_id": "weekly_ens_ref3_aligned",
     "entry_window_start_et": "20:00",
@@ -129,17 +132,20 @@ DEFAULT_AUTOPILOT_CONFIG: Dict[str, Any] = {
     "max_ask_cents": DEFAULT_MAX_ASK_CENTS,
     "max_spread_cents": DEFAULT_MAX_SPREAD_CENTS,
     "max_budget_usd": 50.0,
+    "weekly_max_budget_usd": 100.0,
     "consensus_sizing_enabled": True,
     "maker_first_enabled": True,
     "auto_tp_enabled": False,
     "runner_tp_cents": None,
     "auto_sync_sheets": True,
+    "auto_price_sync_enabled": True,
     "anchor_two_tranche_enabled": True,
     "tranche1_weight": 0.60,
     "anti_chase_max_atr": 0.60,
     "gift_boost_atr": 0.25,
     "phase2_anchor_migrated": True,
     "dual_pullback_v1_migrated": True,
+    "weekly_100_autopilot_migrated": True,
 }
 
 _HHMM_RE = re.compile(r"^([01]\d|2[0-3]):([0-5]\d)$")
@@ -262,12 +268,14 @@ class AutoPilotScheduler:
         smart_engine: SmartNarrowingEngine,
         kalshi_manager: KalshiTradingManager,
         sync_profile_fn: Optional[Callable[[str], Dict[str, Any]]] = None,
+        price_sync_manager: Optional[GoldPriceSyncManager] = None,
     ) -> None:
         self.storage = storage
         self.engine = engine
         self.smart_engine = smart_engine
         self.kalshi_manager = kalshi_manager
         self.sync_profile_fn = sync_profile_fn
+        self.price_sync_manager = price_sync_manager
 
         self.data_dir = storage.data_dir
         self.config_file = self.data_dir / "autopilot_config.json"
@@ -287,6 +295,8 @@ class AutoPilotScheduler:
         self._last_check_et: Optional[str] = None
         self._last_cycle_summary: Optional[Dict[str, Any]] = None
         self._last_auto_sync_et_date: Optional[str] = None
+        self._executed_price_sync_slots: set[Tuple[str, str]] = set()
+        self._last_auto_price_sync_attempt_utc: Optional[datetime.datetime] = None
         self._last_phase2_telemetry: Optional[Dict[str, Any]] = None
         self._recent_events: List[Dict[str, Any]] = []
 
@@ -318,6 +328,13 @@ class AutoPilotScheduler:
                         if not migrated.get("dual_pullback_v1_migrated"):
                             migrated["auto_tp_enabled"] = False
                             migrated["dual_pullback_v1_migrated"] = True
+                            cfg_dirty = True
+                        if not migrated.get("weekly_100_autopilot_migrated"):
+                            migrated["weekly_enabled"] = True
+                            migrated["weekly_max_budget_usd"] = 100.0
+                            migrated.setdefault("weekly_chain_id", "weekly_ens_ref3_aligned")
+                            migrated["auto_price_sync_enabled"] = True
+                            migrated["weekly_100_autopilot_migrated"] = True
                             cfg_dirty = True
                         if cfg_dirty:
                             _atomic_write_json(self.config_file, migrated)
@@ -478,9 +495,25 @@ class AutoPilotScheduler:
                 else 50.0
             )
         except (TypeError, ValueError):
-            raise ValueError("سقف بودجه دلاری سبد باید عدد معتبر باشد.")
+            raise ValueError("سقف بودجه دلاری سبد روزانه باید عدد معتبر باشد.")
         if math.isnan(max_budget) or math.isinf(max_budget) or max_budget < 1.0 or max_budget > 100000.0:
-            raise ValueError("سقف بودجه دلاری سبد باید حداقل ۱ دلار باشد.")
+            raise ValueError("سقف بودجه دلاری سبد روزانه باید حداقل ۱ دلار باشد.")
+
+        try:
+            weekly_max_budget = float(
+                candidate.get("weekly_max_budget_usd")
+                if candidate.get("weekly_max_budget_usd") is not None
+                else 100.0
+            )
+        except (TypeError, ValueError):
+            raise ValueError("سقف بودجه دلاری سبد هفتگی (KXGOLDW) باید عدد معتبر باشد.")
+        if (
+            math.isnan(weekly_max_budget)
+            or math.isinf(weekly_max_budget)
+            or weekly_max_budget < 1.0
+            or weekly_max_budget > 100000.0
+        ):
+            raise ValueError("سقف بودجه دلاری سبد هفتگی (KXGOLDW) باید حداقل ۱ دلار باشد.")
 
         try:
             t1_weight = float(
@@ -530,7 +563,7 @@ class AutoPilotScheduler:
             "enabled": bool(candidate.get("enabled", False)),
             "execution_mode": mode_raw,
             "daily_enabled": bool(candidate.get("daily_enabled", True)),
-            "weekly_enabled": bool(candidate.get("weekly_enabled", False)),
+            "weekly_enabled": bool(candidate.get("weekly_enabled", True)),
             "daily_chain_id": daily_cid,
             "weekly_chain_id": weekly_cid,
             "entry_window_start_et": start_hm,
@@ -543,17 +576,20 @@ class AutoPilotScheduler:
             "max_ask_cents": max_ask_c,
             "max_spread_cents": max_spread_c,
             "max_budget_usd": round(max_budget, 2),
+            "weekly_max_budget_usd": round(weekly_max_budget, 2),
             "consensus_sizing_enabled": cs_flag,
             "maker_first_enabled": bool(candidate.get("maker_first_enabled", True)),
             "auto_tp_enabled": bool(candidate.get("auto_tp_enabled", False)),
             "runner_tp_cents": runner_tp_val,
             "auto_sync_sheets": bool(candidate.get("auto_sync_sheets", True)),
+            "auto_price_sync_enabled": bool(candidate.get("auto_price_sync_enabled", True)),
             "anchor_two_tranche_enabled": bool(candidate.get("anchor_two_tranche_enabled", True)),
             "tranche1_weight": round(t1_weight, 4),
             "anti_chase_max_atr": round(anti_chase_atr, 4),
             "gift_boost_atr": round(gift_atr, 4),
             "phase2_anchor_migrated": bool(candidate.get("phase2_anchor_migrated", True)),
             "dual_pullback_v1_migrated": bool(candidate.get("dual_pullback_v1_migrated", True)),
+            "weekly_100_autopilot_migrated": bool(candidate.get("weekly_100_autopilot_migrated", True)),
         }
 
     def save_config(self, updates: Dict[str, Any]) -> Dict[str, Any]:
@@ -567,6 +603,7 @@ class AutoPilotScheduler:
                 **{k: v for k, v in patch.items() if v is not None or k == "runner_tp_cents"},
                 "phase2_anchor_migrated": True,
                 "dual_pullback_v1_migrated": True,
+                "weekly_100_autopilot_migrated": True,
             }
             validated = self._normalize_config_dict(merged, enforce_live_key_check=True)
             _atomic_write_json(self.config_file, validated)
@@ -857,15 +894,113 @@ class AutoPilotScheduler:
                 pass
             self._bg_task = None
 
+    def _maybe_run_auto_price_sync(
+        self,
+        *,
+        dt_now: datetime.datetime,
+        cfg: Dict[str, Any],
+        trigger_source: str,
+    ) -> Optional[Dict[str, Any]]:
+        """
+        Automatically settle `GC=F` `17:00 America/New_York` candles:
+          1) At scheduled post-close slots `17:05`, `17:20`, and `18:00 ET` (once per slot per ET date), and
+          2) Before AutoPilot order evaluation / reconciliation whenever unsettled past candles (`<= settled_cutoff`)
+             exist on `/app/data/datasets/gold.parquet` (throttled to 10 minutes between automatic retries).
+        Never touches astronomical, Decan, 4-digit `GEO-FIG`, or `77/70/147` Gematria columns.
+        """
+        if self.price_sync_manager is None or not bool(cfg.get("auto_price_sync_enabled", True)):
+            return None
+
+        from .price_sync import fetch_gcf_1700_ny_session_closes
+
+        if (
+            os.environ.get("PYTEST_CURRENT_TEST")
+            and getattr(self.price_sync_manager, "_fetch_closes_fn", None) is fetch_gcf_1700_ny_session_closes
+        ):
+            return None
+
+        try:
+            prof, _ = self._resolve_active_profile_and_parquet()
+            prof_id = str(prof["id"])
+        except Exception:
+            prof_id = "gold"
+
+        now_et = dt_now.astimezone(NY_TZ)
+        today_et = now_et.strftime("%Y-%m-%d")
+        now_mins = now_et.hour * 60 + now_et.minute
+
+        matched_slot_label: Optional[str] = None
+        for sh, sm, slbl in AUTO_PRICE_SYNC_SLOTS_ET:
+            slot_mins = sh * 60 + sm
+            if slot_mins <= now_mins <= slot_mins + 14 and (today_et, slbl) not in self._executed_price_sync_slots:
+                matched_slot_label = slbl
+                break
+
+        ps_status = self.price_sync_manager.get_status(profile_id=prof_id, now_utc=dt_now)
+        needs_catchup = bool(ps_status.get("needs_sync"))
+
+        if matched_slot_label is None and not needs_catchup:
+            return None
+
+        if matched_slot_label is None and self._last_auto_price_sync_attempt_utc is not None:
+            elapsed_sec = abs((dt_now - self._last_auto_price_sync_attempt_utc).total_seconds())
+            if elapsed_sec < 600.0 and trigger_source != "STARTUP_AUTO_SYNC":
+                return None
+
+        if matched_slot_label is not None:
+            self._executed_price_sync_slots.add((today_et, matched_slot_label))
+        self._last_auto_price_sync_attempt_utc = dt_now
+
+        trig_lbl = (
+            f"AUTO_SLOT_{matched_slot_label}_ET"
+            if matched_slot_label is not None
+            else f"AUTO_PRE_EVAL_{trigger_source}"
+        )
+        try:
+            res = self.price_sync_manager.sync_pending_prices(
+                profile_id=prof_id,
+                now_utc=dt_now,
+                trigger_source=trig_lbl,
+                force_network=(matched_slot_label is not None),
+            )
+            if res.get("updated"):
+                self._push_event(
+                    "SUCCESS",
+                    f"آپدیت خودکار قیمت طلا (GC=F · ۱۷:۰۰ NY) [{trig_lbl}]: {res.get('message')}",
+                    now_utc=dt_now,
+                )
+            return res
+        except Exception as exc:
+            self._push_event(
+                "WARN",
+                f"آپدیت خودکار قیمت طلا ({trig_lbl}) موقتاً خطا داد (ادامه با آخرین دیتاست معتبر): {exc}",
+                now_utc=dt_now,
+            )
+            return {"ok": False, "error": str(exc), "trigger": trig_lbl}
+
     async def _background_loop(self) -> None:
         # Short initial delay so container healthcheck responds immediately on boot
         if self._stop_event is None:
             return
         try:
-            await asyncio.wait_for(self._stop_event.wait(), timeout=5.0)
+            await asyncio.wait_for(self._stop_event.wait(), timeout=2.0)
             return
         except asyncio.TimeoutError:
             pass
+
+        # Settle any pending past 17:00 NY Gold candles immediately on server boot before first AutoPilot cycle
+        if self.price_sync_manager is not None and not os.environ.get("PYTEST_CURRENT_TEST"):
+            try:
+                cfg_boot = self.get_config()
+                if cfg_boot.get("auto_price_sync_enabled", True):
+                    await asyncio.to_thread(
+                        self._maybe_run_auto_price_sync,
+                        dt_now=datetime.datetime.now(datetime.timezone.utc),
+                        cfg=cfg_boot,
+                        trigger_source="STARTUP_AUTO_SYNC",
+                    )
+            except Exception as exc:
+                self._push_event("WARN", f"خطا در تسویه اولیه قیمت هنگام استارت سرور: {exc}")
 
         while self._scheduler_running and self._stop_event is not None and not self._stop_event.is_set():
             try:
@@ -1094,6 +1229,9 @@ class AutoPilotScheduler:
                 rep_changed = False
                 exec_mode = str(rep.get("execution_mode") or "DRY_RUN").upper()
                 t_date = str(rep.get("target_date") or "")
+                rep_ev_sd, _ = extract_ny_settlement_date_and_time(
+                    {}, event_ticker=str(rep.get("event_ticker") or "")
+                )
 
                 if exec_mode == "LIVE" and live_resting_ids is None:
                     try:
@@ -1116,16 +1254,26 @@ class AutoPilotScheduler:
                         live_resting_ids = set()
                         live_resting_orders_cache = []
 
+                def _resolve_eff_cancel_date_obj() -> Optional[datetime.date]:
+                    d_cands: List[datetime.date] = []
+                    for ds in (t_date, rep_ev_sd):
+                        if ds:
+                            try:
+                                d_cands.append(datetime.date.fromisoformat(str(ds).strip()))
+                            except ValueError:
+                                pass
+                    return min(d_cands) if d_cands else None
+
                 def _is_before_leg_cancel_cutoff(cancel_et_val: str) -> bool:
-                    if not cancel_et_val or not t_date:
+                    eff_d = _resolve_eff_cancel_date_obj()
+                    if not cancel_et_val or eff_d is None:
                         return False
                     try:
                         _, exp_m = _parse_hhmm_minutes(cancel_et_val, "cancel_after_et")
-                        td_d = datetime.date.fromisoformat(t_date)
                         c_dt = datetime.datetime(
-                            td_d.year,
-                            td_d.month,
-                            td_d.day,
+                            eff_d.year,
+                            eff_d.month,
+                            eff_d.day,
                             exp_m // 60,
                             exp_m % 60,
                             0,
@@ -1416,14 +1564,14 @@ class AutoPilotScheduler:
                         p2_d = round(limit_p / 100.0, 4)
                         cancel_et_str = str(lg.get("cancel_after_et") or DUAL_P2_CANCEL_AFTER_ET).strip()
                         is_past_cancel_after = False
-                        if cancel_et_str and t_date:
+                        eff_cancel_d = _resolve_eff_cancel_date_obj()
+                        if cancel_et_str and eff_cancel_d is not None:
                             try:
                                 _, exp_mins = _parse_hhmm_minutes(cancel_et_str, "cancel_after_et")
-                                td_obj = datetime.date.fromisoformat(t_date)
                                 cancel_dt = datetime.datetime(
-                                    td_obj.year,
-                                    td_obj.month,
-                                    td_obj.day,
+                                    eff_cancel_d.year,
+                                    eff_cancel_d.month,
+                                    eff_cancel_d.day,
                                     exp_mins // 60,
                                     exp_mins % 60,
                                     0,
@@ -1433,12 +1581,19 @@ class AutoPilotScheduler:
                             except Exception:
                                 is_past_cancel_after = False
 
-                        market_settled_now = (mkt_result in ("yes", "no")) or bool(
-                            t_date and t_date in settled_map and settled_map[t_date] > 0
+                        eff_settled_px = (
+                            settled_map.get(t_date)
+                            if (t_date and t_date in settled_map and settled_map[t_date] > 0)
+                            else (
+                                settled_map.get(rep_ev_sd)
+                                if (rep_ev_sd and rep_ev_sd in settled_map and settled_map[rep_ev_sd] > 0)
+                                else None
+                            )
                         )
+                        market_settled_now = (mkt_result in ("yes", "no")) or (eff_settled_px is not None)
 
                         # 0.A) Sync LIVE order status from Kalshi or check DRY-RUN pullback fill before 11:30 ET
-                        if exec_mode == "LIVE" and oid and not oid.startswith("paper-"):
+                        if exec_mode == "LIVE" and oid and not oid.startswith("paper-") and is_gold_series_ticker(tkr):
                             try:
                                 st_live = self.kalshi_manager.fetch_order_status(oid, market_ticker=tkr)
                                 live_fill = min(req_cnt, max(prev_filled, int(st_live.get("fill_count") or 0)))
@@ -1578,8 +1733,10 @@ class AutoPilotScheduler:
 
                         # 0.B) 11:30 ET Auto-Expiry (or Market Settled While Still RESTING/PARTIAL)
                         if (
-                            l_status in ("RESTING", "PARTIAL") or ord_status in ("RESTING", "PARTIAL")
-                        ) and (is_past_cancel_after or market_settled_now):
+                            (l_status in ("RESTING", "PARTIAL") or ord_status in ("RESTING", "PARTIAL"))
+                            and (is_past_cancel_after or market_settled_now)
+                            and is_gold_series_ticker(tkr)
+                        ):
                             c_info = self.kalshi_manager.safe_cancel_order_and_read_fills(
                                 oid,
                                 market_ticker=tkr,
@@ -1804,12 +1961,21 @@ class AutoPilotScheduler:
                     won_yes: Optional[bool] = None
                     settle_gold_price: Optional[float] = mkt_exp_val
 
+                    resolved_map_px = (
+                        settled_map.get(t_date)
+                        if (t_date and t_date in settled_map and settled_map[t_date] > 0)
+                        else (
+                            settled_map.get(rep_ev_sd)
+                            if (rep_ev_sd and rep_ev_sd in settled_map and settled_map[rep_ev_sd] > 0)
+                            else None
+                        )
+                    )
                     if mkt_result in ("yes", "no"):
                         won_yes = mkt_result == "yes"
-                        if settle_gold_price is None and t_date in settled_map:
-                            settle_gold_price = settled_map[t_date]
-                    elif t_date and t_date in settled_map and settled_map[t_date] > 0:
-                        settle_gold_price = round(float(settled_map[t_date]), 2)
+                        if settle_gold_price is None and resolved_map_px is not None:
+                            settle_gold_price = resolved_map_px
+                    elif resolved_map_px is not None:
+                        settle_gold_price = round(float(resolved_map_px), 2)
                         st_type = str(lg.get("strike_type") or "greater").lower()
                         fl = lg.get("floor_strike")
                         cp = lg.get("cap_strike")
@@ -2171,7 +2337,7 @@ class AutoPilotScheduler:
                     }
                 open_events_by_tkr[ev_tkr]["markets"].append(nm)
 
-            # Enrich settlement_date from /events if missing on market payload
+            # Enrich settlement_date from /events payload (authoritative for holiday early-settlement weeks)
             try:
                 ev_res = self.kalshi_manager._cached_public_get(
                     cache_key=f"events:{s_tkr}",
@@ -2181,7 +2347,7 @@ class AutoPilotScheduler:
                 )
                 for ev in ev_res.get("events") or []:
                     ev_tkr = str(ev.get("event_ticker") or "")
-                    if ev_tkr in open_events_by_tkr and not open_events_by_tkr[ev_tkr].get("settlement_date"):
+                    if ev_tkr in open_events_by_tkr:
                         ny_d, ny_t = extract_ny_settlement_date_and_time(ev, event_ticker=ev_tkr)
                         if ny_d:
                             open_events_by_tkr[ev_tkr]["settlement_date"] = ny_d
@@ -2285,6 +2451,13 @@ class AutoPilotScheduler:
             _, cutoff_mins = _parse_hhmm_minutes(cfg["entry_window_cutoff_et"], "cutoff")
             clock_in_window = _is_ny_clock_in_window(now_et_dt, start_mins, cutoff_mins)
 
+            # Step 0: Automatic post-17:00 NY (`17:05 / 17:20 / 18:00 ET`) & pre-AutoPilot Gold `GC=F` candle settlement
+            price_sync_summary = self._maybe_run_auto_price_sync(
+                dt_now=dt_now,
+                cfg=cfg,
+                trigger_source=trigger_source,
+            )
+
             # Step A: Always monitor, mark-to-market, Auto-TP & settle open positions
             reconcile_summary = self.reconcile_open_positions(now_utc=dt_now)
 
@@ -2302,6 +2475,7 @@ class AutoPilotScheduler:
                     "timestamp_et": now_et_str,
                     "trigger_source": trigger_source,
                     "in_entry_window": clock_in_window,
+                    "price_sync": price_sync_summary,
                     "reconcile": reconcile_summary,
                     "entry_evaluated": False,
                     "reason": "اتوپایلوت خاموش است (فقط پایش و تسویه پوزیشن‌های باز انجام شد).",
@@ -2375,6 +2549,7 @@ class AutoPilotScheduler:
                 "trigger_source": trigger_source,
                 "in_entry_window": any_in_target_window if active_timeframes else clock_in_window,
                 "ignore_time_window": ignore_time_window,
+                "price_sync": price_sync_summary,
                 "reconcile": reconcile_summary,
                 "entry_evaluated": any_entry_evaluated,
                 "timeframes": timeframe_outcomes,
@@ -2914,7 +3089,12 @@ class AutoPilotScheduler:
         max_spread_c = int(cfg.get("max_spread_cents", DEFAULT_MAX_SPREAD_CENTS))
         runner_tp_c = cfg.get("runner_tp_cents")
         k_st = self.kalshi_manager.get_public_status()
-        eff_max_budget = round(min(float(cfg["max_budget_usd"]), float(k_st["max_order_usd"])), 2)
+        configured_tf_budget = (
+            float(cfg.get("weekly_max_budget_usd", 100.0))
+            if timeframe == "weekly"
+            else float(cfg["max_budget_usd"])
+        )
+        eff_max_budget = round(min(configured_tf_budget, float(k_st["max_order_usd"])), 2)
 
         has_fixed_daily_p0 = bool(timeframe == "daily" and locked_daily_p0 and locked_daily_p0 > 0)
 
@@ -4507,10 +4687,16 @@ class AutoPilotScheduler:
             now_et_str=now_et_full,
         )
         k_status = self.kalshi_manager.get_public_status()
+        price_sync_st = (
+            self.price_sync_manager.get_status(now_utc=dt_now)
+            if self.price_sync_manager is not None
+            else None
+        )
         return {
             "strategy_id": DUAL_PULLBACK_STRATEGY_ID,
             "strategy_badge_fa": DUAL_PULLBACK_BADGE_FA,
             "config": cfg,
+            "price_sync": price_sync_st,
             "phase2_telemetry": phase2_telemetry,
             "scheduler_running": self._scheduler_running,
             "kalshi_connected": bool(k_status.get("connected")),

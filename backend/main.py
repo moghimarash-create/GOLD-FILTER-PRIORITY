@@ -32,6 +32,11 @@ from .schema import COLUMNS_94, CORE_3X3_COLUMNS, DRAWER_TITLES, GROUP_TITLES, K
 from .smart_narrowing import SmartNarrowingEngine
 from .storage import StorageManager
 from .kalshi_client import KalshiTradingManager
+from .price_sync import (
+    GoldPriceSyncManager,
+    fetch_gcf_1700_ny_session_closes,
+    preserve_settled_prices_across_sheet_sync,
+)
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
 FRONTEND_DIST = PROJECT_ROOT / "frontend" / "dist"
@@ -646,16 +651,23 @@ class AutoPilotConfigRequest(BaseModel):
     max_ask_cents: Optional[int] = None
     max_spread_cents: Optional[int] = None
     max_budget_usd: Optional[float] = None
+    weekly_max_budget_usd: Optional[float] = None
     consensus_sizing_enabled: Optional[bool] = None
     smart_sizing_enabled: Optional[bool] = None
     maker_first_enabled: Optional[bool] = None
     auto_tp_enabled: Optional[bool] = None
     runner_tp_cents: Optional[int] = None
     auto_sync_sheets: Optional[bool] = None
+    auto_price_sync_enabled: Optional[bool] = None
     anchor_two_tranche_enabled: Optional[bool] = None
     tranche1_weight: Optional[float] = None
     anti_chase_max_atr: Optional[float] = None
     gift_boost_atr: Optional[float] = None
+
+
+class PriceSyncRequest(BaseModel):
+    profile_id: Optional[str] = None
+    force: bool = False
 
 
 class AutoPilotRunNowRequest(BaseModel):
@@ -669,6 +681,16 @@ def create_app(data_dir: Optional[Path] = None) -> FastAPI:
     smart_engine = SmartNarrowingEngine()
     kalshi_manager = KalshiTradingManager(data_dir=storage.data_dir)
 
+    def _invalidate_caches(profile_id: str, _pq_path: Path) -> None:
+        engine.invalidate(profile_id)
+        smart_engine.invalidate(profile_id)
+
+    price_sync_manager = GoldPriceSyncManager(
+        data_dir=storage.data_dir,
+        parquet_path_resolver=storage.parquet_path,
+        on_dataset_updated=_invalidate_caches,
+    )
+
     def _autopilot_sync_sheets(profile_id: str) -> Dict[str, Any]:
         if os.environ.get("PYTEST_CURRENT_TEST"):
             return {"synced": False, "skipped_pytest": True}
@@ -679,11 +701,19 @@ def create_app(data_dir: Optional[Path] = None) -> FastAPI:
             gid=prof.get("gid"),
         )
         pq_path = storage.parquet_path(prof["id"])
-        summary = rows_to_parquet(raw_rows, pq_path, source_label=f"gsheet:{auth_mode}")
+        safe_rows, preserved_cnt = preserve_settled_prices_across_sheet_sync(pq_path, raw_rows)
+        summary = rows_to_parquet(safe_rows, pq_path, source_label=f"gsheet:{auth_mode}")
         storage.update_profile_sync_meta(prof["id"], f"gsheet:{auth_mode}")
         engine.invalidate(prof["id"])
         smart_engine.invalidate(prof["id"])
-        return {"synced": True, "summary": summary}
+        try:
+            price_sync_manager.sync_pending_prices(
+                profile_id=prof["id"],
+                trigger_source="POST_GSHEET_SYNC",
+            )
+        except Exception:
+            pass
+        return {"synced": True, "preserved_settled_rows": preserved_cnt, "summary": summary}
 
     autopilot = AutoPilotScheduler(
         storage=storage,
@@ -691,6 +721,7 @@ def create_app(data_dir: Optional[Path] = None) -> FastAPI:
         smart_engine=smart_engine,
         kalshi_manager=kalshi_manager,
         sync_profile_fn=_autopilot_sync_sheets,
+        price_sync_manager=price_sync_manager,
     )
 
     @asynccontextmanager
@@ -712,6 +743,7 @@ def create_app(data_dir: Optional[Path] = None) -> FastAPI:
     app.state.engine = engine
     app.state.smart_engine = smart_engine
     app.state.kalshi_manager = kalshi_manager
+    app.state.price_sync = price_sync_manager
     app.state.autopilot = autopilot
 
     app.add_middleware(
@@ -886,6 +918,8 @@ def create_app(data_dir: Optional[Path] = None) -> FastAPI:
         if pq_path.exists():
             full_audit = engine.get_dataset_audit(active_id, pq_path)
             audit = {k: v for k, v in full_audit.items() if k not in ("dates", "weekly_dates")}
+        ap_cfg = autopilot.get_config()
+        k_st = kalshi_manager.get_public_status()
         return {
             "ok": True,
             "service": "GOLD-FILTER-PRIORITY",
@@ -896,7 +930,64 @@ def create_app(data_dir: Optional[Path] = None) -> FastAPI:
             "active_profile_id": active_id,
             "has_service_account_env": bool(os.environ.get("GOOGLE_SERVICE_ACCOUNT_JSON", "").strip()),
             "dataset": audit,
+            "price_sync": price_sync_manager.get_status(profile_id=active_id),
+            "autopilot_summary": {
+                "enabled": ap_cfg["enabled"],
+                "execution_mode": ap_cfg["execution_mode"],
+                "daily_enabled": ap_cfg["daily_enabled"],
+                "weekly_enabled": ap_cfg["weekly_enabled"],
+                "daily_budget_usd": ap_cfg["max_budget_usd"],
+                "weekly_budget_usd": ap_cfg["weekly_max_budget_usd"],
+                "daily_chain_id": ap_cfg["daily_chain_id"],
+                "weekly_chain_id": ap_cfg["weekly_chain_id"],
+                "auto_price_sync_enabled": ap_cfg["auto_price_sync_enabled"],
+                "entry_window_start_et": ap_cfg["entry_window_start_et"],
+                "entry_window_cutoff_et": ap_cfg["entry_window_cutoff_et"],
+                "max_order_usd": k_st["max_order_usd"],
+                "max_daily_exposure_usd": k_st["max_daily_exposure_usd"],
+                "kalshi_connected": k_st["connected"],
+            },
             "timestamp": datetime.datetime.now(datetime.timezone.utc).isoformat(),
+        }
+
+    @app.get("/api/prices/status")
+    def api_prices_status(profile_id: Optional[str] = Query(default=None)) -> Dict[str, Any]:
+        state = storage.load_profiles_state()
+        eff_id = profile_id or state["active_profile_id"]
+        return {
+            "ok": True,
+            "profile_id": eff_id,
+            "price_sync": price_sync_manager.get_status(profile_id=eff_id),
+        }
+
+    @app.post("/api/prices/sync")
+    def api_prices_sync(
+        payload: Optional[PriceSyncRequest] = Body(default=None),
+    ) -> Dict[str, Any]:
+        state = storage.load_profiles_state()
+        eff_id = (payload.profile_id if payload and payload.profile_id else None) or state["active_profile_id"]
+        force_net = bool(payload.force) if payload else False
+        try:
+            prof = storage.get_profile(eff_id)
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=str(exc))
+        try:
+            res = price_sync_manager.sync_pending_prices(
+                profile_id=prof["id"],
+                trigger_source="MANUAL_API",
+                force_network=force_net,
+            )
+            pq_path = storage.parquet_path(prof["id"])
+            if res.get("updated"):
+                storage.update_profile_sync_meta(prof["id"], "auto_price_sync:GC=F_1700_NY")
+            audit = engine.get_dataset_audit(prof["id"], pq_path) if pq_path.exists() else None
+        except Exception as exc:
+            raise HTTPException(status_code=502, detail=str(exc))
+        return {
+            **res,
+            "profile_id": prof["id"],
+            "audit": audit,
+            "profile": storage.get_profile(prof["id"]),
         }
 
     @app.get("/api/schema")
@@ -923,6 +1014,7 @@ def create_app(data_dir: Optional[Path] = None) -> FastAPI:
             "ok": True,
             **state,
             "active_audit": audit,
+            "price_sync": price_sync_manager.get_status(profile_id=active_id),
             "has_service_account_env": bool(os.environ.get("GOOGLE_SERVICE_ACCOUNT_JSON", "").strip()),
         }
 
@@ -952,9 +1044,11 @@ def create_app(data_dir: Optional[Path] = None) -> FastAPI:
                     gid=prof.get("gid"),
                 )
                 pq_path = storage.parquet_path(prof["id"])
-                sync_result = rows_to_parquet(raw_rows, pq_path, source_label=f"gsheet:{auth_mode}")
+                safe_rows, _ = preserve_settled_prices_across_sheet_sync(pq_path, raw_rows)
+                sync_result = rows_to_parquet(safe_rows, pq_path, source_label=f"gsheet:{auth_mode}")
                 storage.update_profile_sync_meta(prof["id"], f"gsheet:{auth_mode}")
                 engine.invalidate(prof["id"])
+                smart_engine.invalidate(prof["id"])
             except Exception as exc:
                 sync_error = str(exc)
 
@@ -1001,10 +1095,22 @@ def create_app(data_dir: Optional[Path] = None) -> FastAPI:
                 gid=prof.get("gid"),
             )
             pq_path = storage.parquet_path(prof["id"])
-            summary = rows_to_parquet(raw_rows, pq_path, source_label=f"gsheet:{auth_mode}")
+            safe_rows, preserved_cnt = preserve_settled_prices_across_sheet_sync(pq_path, raw_rows)
+            summary = rows_to_parquet(safe_rows, pq_path, source_label=f"gsheet:{auth_mode}")
             storage.update_profile_sync_meta(prof["id"], f"gsheet:{auth_mode}")
             engine.invalidate(prof["id"])
             smart_engine.invalidate(prof["id"])
+            if (
+                not os.environ.get("PYTEST_CURRENT_TEST")
+                or getattr(price_sync_manager, "_fetch_closes_fn", None) is not fetch_gcf_1700_ny_session_closes
+            ):
+                try:
+                    price_sync_manager.sync_pending_prices(
+                        profile_id=prof["id"],
+                        trigger_source="POST_GSHEET_SYNC",
+                    )
+                except Exception:
+                    pass
             audit = engine.get_dataset_audit(prof["id"], pq_path)
         except Exception as exc:
             raise HTTPException(status_code=400, detail=str(exc))
@@ -1012,8 +1118,10 @@ def create_app(data_dir: Optional[Path] = None) -> FastAPI:
         return {
             "ok": True,
             "message": f"همگام‌سازی Read-Only از تب '{prof['sheet_tab']}' با موفقیت انجام و در Parquet ذخیره شد.",
+            "preserved_settled_rows": preserved_cnt,
             "summary": summary,
             "audit": audit,
+            "price_sync": price_sync_manager.get_status(profile_id=prof["id"]),
             "profile": storage.get_profile(prof["id"]),
         }
 
@@ -1475,11 +1583,22 @@ def create_app(data_dir: Optional[Path] = None) -> FastAPI:
             raise HTTPException(status_code=400, detail=f"Invalid autofilter facet payload: {exc}")
         return api_autofilter_facet(parsed)
 
+    def _resolve_timeframe_budget_usd(tf: str, k_status: Optional[Dict[str, Any]] = None) -> float:
+        ap_cfg = autopilot.get_config()
+        k_eff = k_status or kalshi_manager.get_public_status()
+        tf_base = (
+            float(ap_cfg.get("weekly_max_budget_usd", 100.0))
+            if str(tf or "daily").strip().lower() == "weekly"
+            else float(ap_cfg["max_budget_usd"])
+        )
+        return round(min(tf_base, float(k_eff["max_order_usd"])), 2)
+
     @app.post("/api/manual/query")
     def api_manual_day_query(payload: ManualDayQueryRequest) -> Dict[str, Any]:
         prof, pq_path = _resolve_active_parquet(payload.profile_id)
         chains_state = storage.load_chains_state(timeframe=payload.timeframe)
         k_st = kalshi_manager.get_public_status()
+        eff_tf_budget = _resolve_timeframe_budget_usd(payload.timeframe, k_st)
         res = smart_engine.query_manual_day(
             profile_id=prof["id"],
             parquet_path=pq_path,
@@ -1502,7 +1621,7 @@ def create_app(data_dir: Optional[Path] = None) -> FastAPI:
             reference_chains=chains_state["chains"],
             consensus_sizing_enabled=payload.consensus_sizing_enabled,
             simulator_market_cents=payload.simulator_market_cents,
-            max_order_usd=float(k_st["max_order_usd"]),
+            max_order_usd=eff_tf_budget,
             bankroll_usd=float(k_st["paper_available_usd"]),
         )
         return {"ok": True, "profile_id": prof["id"], **res}
@@ -1537,6 +1656,7 @@ def create_app(data_dir: Optional[Path] = None) -> FastAPI:
         ord_m = payload.order_mode or target_chain.get("order_mode", "priority")
         badge = payload.method_badge or target_chain.get("method_badge", "GOLD-WEEKLY-90+")
         k_st = kalshi_manager.get_public_status()
+        eff_tf_budget = _resolve_timeframe_budget_usd(payload.timeframe, k_st)
 
         res = smart_engine.run_auto_for_target(
             profile_id=prof["id"],
@@ -1559,7 +1679,7 @@ def create_app(data_dir: Optional[Path] = None) -> FastAPI:
             ensemble_id=ens_id,
             consensus_sizing_enabled=payload.consensus_sizing_enabled,
             simulator_market_cents=payload.simulator_market_cents,
-            max_order_usd=float(k_st["max_order_usd"]),
+            max_order_usd=eff_tf_budget,
             bankroll_usd=float(k_st["paper_available_usd"]),
         )
         return {"ok": True, "profile_id": prof["id"], **res}
@@ -1880,6 +2000,7 @@ def create_app(data_dir: Optional[Path] = None) -> FastAPI:
             recompute_targets_fn=_recompute_targets if eff_base_price is None else None,
             consensus_sizing=active_consensus_sizing,
             consensus_sizing_enabled=eff_cs_enabled,
+            max_order_usd_override=_resolve_timeframe_budget_usd(eff_timeframe),
         )
         return {"ok": True, "profile_id": prof["id"], **board}
 

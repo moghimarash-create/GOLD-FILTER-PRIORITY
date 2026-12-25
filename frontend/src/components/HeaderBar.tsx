@@ -13,7 +13,14 @@ import {
   Sparkles,
   Zap,
 } from 'lucide-react';
-import { ActiveTab, DatasetAudit, DatasetProfile, PriorityChain, TimeframeMode } from '../types';
+import {
+  ActiveTab,
+  DatasetAudit,
+  DatasetProfile,
+  PriceSyncStatus,
+  PriorityChain,
+  TimeframeMode,
+} from '../types';
 import { useCollapsibleGlobal } from './CollapsibleBox';
 
 interface Props {
@@ -25,6 +32,9 @@ interface Props {
   onToggleIncludeToday: () => void;
   onSync: () => void;
   isSyncing: boolean;
+  onSyncPrices?: () => void;
+  isSyncingPrices?: boolean;
+  priceSync?: PriceSyncStatus | null;
   onUploadFile: (file: File) => void;
   isUploading: boolean;
   onOpenSettings: () => void;
@@ -56,6 +66,9 @@ export const HeaderBar: React.FC<Props> = ({
   onToggleIncludeToday,
   onSync,
   isSyncing,
+  onSyncPrices,
+  isSyncingPrices = false,
+  priceSync = null,
   onUploadFile,
   isUploading,
   onOpenSettings,
@@ -295,6 +308,41 @@ export const HeaderBar: React.FC<Props> = ({
             <RefreshCw className={`h-3.5 w-3.5 text-sky-600 ${isSyncing ? 'animate-spin' : ''}`} />
             <span>{isSyncing ? 'در حال دریافت...' : 'به‌روزرسانی از شیت‌ها'}</span>
           </button>
+
+          {/* Settle Daily 17:00 NY Gold Candles (GC=F) + Live Last Auto-Sync Indicator */}
+          {onSyncPrices && (
+            <button
+              id="sync-prices-btn"
+              data-testid="sync-prices-btn"
+              type="button"
+              onClick={onSyncPrices}
+              disabled={isSyncingPrices}
+              title={
+                priceSync?.last_success_et
+                  ? `آپدیت خودکار قیمت طلا (GC=F · ۱۷:۰۰ NY) · آخرین بررسی: ${priceSync.last_success_et} · زمان‌بند پس‌زمینه: ۱۷:۰۵، ۱۷:۲۰ و ۱۸:۰۰ ET`
+                  : 'تسویه خودکار کندل‌های ۱۷:۰۰ نیویورک طلا (GC=F) بدون تغییر ستون‌های نجومی/رمل/جمتریا'
+              }
+              className="h-8 px-2.5 rounded-md text-xs font-extrabold border border-amber-300 bg-amber-50 hover:bg-amber-100 text-amber-950 flex items-center gap-1.5 transition disabled:opacity-50 whitespace-nowrap"
+            >
+              <RefreshCw
+                className={`h-3.5 w-3.5 text-amber-700 ${isSyncingPrices ? 'animate-spin' : ''}`}
+              />
+              <span>{isSyncingPrices ? 'تسویه قیمت...' : '⚡ تسویه قیمت ۱۷:۰۰ NY'}</span>
+              {(priceSync?.last_settled_date || audit?.last_settled_date) && (
+                <span
+                  dir="ltr"
+                  data-testid="header-price-sync-badge"
+                  className={`px-1.5 py-0.5 rounded font-mono text-[10px] font-extrabold leading-none ltr-num ${
+                    priceSync?.up_to_date !== false
+                      ? 'bg-emerald-600 text-white'
+                      : 'bg-amber-200 text-amber-950'
+                  }`}
+                >
+                  GC=F · {priceSync?.last_settled_date || audit?.last_settled_date}
+                </span>
+              )}
+            </button>
+          )}
 
           {/* Direct XLSX Upload */}
           <input

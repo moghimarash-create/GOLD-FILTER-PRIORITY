@@ -1,17 +1,26 @@
-import React, { useMemo } from 'react';
+import React, { useCallback, useEffect, useMemo, useState } from 'react';
 import {
   ArrowUpLeft,
+  Bot,
   CheckCircle2,
   CopyCheck,
   GitMerge,
   Layers,
   ListFilter,
+  Save,
   Scale,
   ShieldCheck,
   XCircle,
   Zap,
 } from 'lucide-react';
-import { AutoRunResponse, KalshiScalingMode, TimeframeMode } from '../types';
+import { api } from '../api';
+import {
+  AutoPilotStatusResponse,
+  AutoRunResponse,
+  KalshiScalingMode,
+  PriceSyncStatus,
+  TimeframeMode,
+} from '../types';
 import { CollapsibleBox } from './CollapsibleBox';
 import { KalshiTargetLadderPanel } from './KalshiTargetLadderPanel';
 import { ElementCell, ResultBadge, formatPrice } from './TableBadges';
@@ -31,6 +40,9 @@ interface Props {
   onChangeScalingMode?: (mode: KalshiScalingMode) => void;
   strikeStep?: number;
   onChangeStrikeStep?: (step: number) => void;
+  priceSync?: PriceSyncStatus | null;
+  onBudgetsSaved?: () => void;
+  onNotify?: (msg: string, isError?: boolean) => void;
 }
 
 export const AutoRunTab: React.FC<Props> = ({
@@ -47,10 +59,70 @@ export const AutoRunTab: React.FC<Props> = ({
   onChangeScalingMode,
   strikeStep = 10,
   onChangeStrikeStep,
+  priceSync = null,
+  onBudgetsSaved,
+  onNotify,
 }) => {
   const isWeekly = timeframe === 'weekly';
   const isEnsemble = Boolean(data?.is_ensemble && data?.ensemble);
   const ensMeta = data?.ensemble ?? null;
+
+  const [apStatus, setApStatus] = useState<AutoPilotStatusResponse | null>(null);
+  const [dailyEnabledDraft, setDailyEnabledDraft] = useState<boolean>(true);
+  const [weeklyEnabledDraft, setWeeklyEnabledDraft] = useState<boolean>(true);
+  const [dailyBudgetDraft, setDailyBudgetDraft] = useState<number>(50);
+  const [weeklyBudgetDraft, setWeeklyBudgetDraft] = useState<number>(100);
+  const [savingBudgets, setSavingBudgets] = useState<boolean>(false);
+  const [budgetRefreshTick, setBudgetRefreshTick] = useState<number>(0);
+
+  const loadAutoPilotBudgets = useCallback(async () => {
+    try {
+      const st = await api.getAutoPilotStatus();
+      setApStatus(st);
+      setDailyEnabledDraft(Boolean(st.config?.daily_enabled ?? true));
+      setWeeklyEnabledDraft(Boolean(st.config?.weekly_enabled ?? true));
+      setDailyBudgetDraft(Number(st.config?.max_budget_usd ?? 50));
+      setWeeklyBudgetDraft(Number(st.config?.weekly_max_budget_usd ?? 100));
+    } catch {
+      // Non-fatal initial load
+    }
+  }, []);
+
+  useEffect(() => {
+    loadAutoPilotBudgets();
+  }, [loadAutoPilotBudgets]);
+
+  const handleSaveAutoPilotBudgets = async () => {
+    setSavingBudgets(true);
+    try {
+      const cleanDaily = Math.max(1, Number(dailyBudgetDraft) || 50);
+      const cleanWeekly = Math.max(1, Number(weeklyBudgetDraft) || 100);
+      const res = await api.saveAutoPilotConfig({
+        daily_enabled: dailyEnabledDraft,
+        weekly_enabled: weeklyEnabledDraft,
+        max_budget_usd: cleanDaily,
+        weekly_max_budget_usd: cleanWeekly,
+      });
+      setApStatus(res.status);
+      setDailyEnabledDraft(Boolean(res.config.daily_enabled));
+      setWeeklyEnabledDraft(Boolean(res.config.weekly_enabled));
+      setDailyBudgetDraft(Number(res.config.max_budget_usd));
+      setWeeklyBudgetDraft(Number(res.config.weekly_max_budget_usd ?? 100));
+      setBudgetRefreshTick((t) => t + 1);
+      if (onBudgetsSaved) onBudgetsSaved();
+      if (onNotify) {
+        onNotify(
+          `بودجه اتوپایلوت طلا ذخیره شد · روزانه KXGOLDD: $${res.config.max_budget_usd.toFixed(0)} · هفتگی KXGOLDW: $${(res.config.weekly_max_budget_usd ?? 100).toFixed(0)}`
+        );
+      }
+    } catch (err: unknown) {
+      if (onNotify) {
+        onNotify(err instanceof Error ? err.message : 'خطا در ذخیره بودجه روزانه و هفتگی', true);
+      }
+    } finally {
+      setSavingBudgets(false);
+    }
+  };
 
   const effectiveP0 = useMemo(() => {
     if (customBasePrice !== null && customBasePrice !== undefined && customBasePrice > 0) {
@@ -112,6 +184,8 @@ export const AutoRunTab: React.FC<Props> = ({
       </span>
     </>
   ) : null;
+
+  const effPriceSync = priceSync || apStatus?.price_sync || null;
 
   return (
     <div className="flex flex-col gap-3">
@@ -207,6 +281,109 @@ export const AutoRunTab: React.FC<Props> = ({
           <CopyCheck className="h-3.5 w-3.5" />
           <span>بازکردن همین پله‌ها در فیلتر دستی AutoFilter</span>
         </button>
+      </div>
+
+      {/* Dedicated Daily ($50 KXGOLDD) & Weekly ($100 KXGOLDW) AutoPilot Budget Bar */}
+      <div
+        data-testid="autorun-autopilot-budgets-bar"
+        className="flex flex-wrap items-center justify-between gap-3 p-3 rounded-xl border border-amber-300 bg-gradient-to-l from-amber-50/90 via-white to-indigo-50/70 text-xs shadow-2xs"
+      >
+        <div className="flex flex-wrap items-center gap-2">
+          <Bot className="h-4 w-4 text-amber-700 shrink-0" />
+          <span className="font-extrabold text-slate-900">
+            بودجه‌های فعال اتوپایلوت طلا (DUAL_ATM_PULLBACK_V1 · ایزوله gfp):
+          </span>
+          <span
+            data-testid="autorun-autopilot-mode-badge"
+            className={`px-2 py-0.5 rounded border text-[11px] font-extrabold ${
+              apStatus?.config?.enabled
+                ? apStatus.config.execution_mode === 'LIVE'
+                  ? 'bg-rose-100 text-rose-900 border-rose-300'
+                  : 'bg-emerald-100 text-emerald-900 border-emerald-300'
+                : 'bg-slate-100 text-slate-700 border-slate-300'
+            }`}
+          >
+            {apStatus?.config?.enabled
+              ? `اتوپایلوت ${apStatus.config.execution_mode} فعال`
+              : 'اتوپایلوت آماده'}
+          </span>
+          {effPriceSync?.last_settled_date && (
+            <span
+              dir="ltr"
+              data-testid="autorun-price-sync-pill"
+              className="px-2 py-0.5 rounded bg-emerald-50 border border-emerald-300 text-emerald-900 font-mono text-[11px] font-extrabold ltr-num"
+            >
+              GC=F 17:00 NY ≤ {effPriceSync.last_settled_date}
+            </span>
+          )}
+        </div>
+
+        <div className="flex flex-wrap items-center gap-2.5">
+          {/* Daily KXGOLDD Base Budget ($50 -> 3/3=$50, 2/3=$25) */}
+          <div className="flex items-center gap-1.5 rounded-lg border border-sky-300 bg-white px-2.5 py-1">
+            <label className="inline-flex items-center gap-1 font-extrabold text-sky-950 cursor-pointer">
+              <input
+                type="checkbox"
+                checked={dailyEnabledDraft}
+                onChange={(e) => setDailyEnabledDraft(e.target.checked)}
+                data-testid="autorun-daily-enabled-checkbox"
+                className="accent-sky-700 h-3.5 w-3.5"
+              />
+              <span>روزانه KXGOLDD ($):</span>
+            </label>
+            <input
+              dir="ltr"
+              type="number"
+              min={1}
+              step="1"
+              value={dailyBudgetDraft}
+              onChange={(e) => setDailyBudgetDraft(Math.max(1, Number(e.target.value) || 50))}
+              data-testid="autorun-daily-budget-input"
+              className="h-7 w-16 rounded border border-sky-300 bg-sky-50/50 px-1.5 font-mono text-xs font-extrabold text-center ltr-num"
+            />
+            <span dir="ltr" className="text-[10px] font-mono font-bold text-slate-600 ltr-num">
+              (3/3=${dailyBudgetDraft} · 2/3=${(dailyBudgetDraft * 0.5).toFixed(0)})
+            </span>
+          </div>
+
+          {/* Weekly KXGOLDW Base Budget ($100 -> 3/3=$100, 2/3=$50) */}
+          <div className="flex items-center gap-1.5 rounded-lg border border-indigo-300 bg-white px-2.5 py-1">
+            <label className="inline-flex items-center gap-1 font-extrabold text-indigo-950 cursor-pointer">
+              <input
+                type="checkbox"
+                checked={weeklyEnabledDraft}
+                onChange={(e) => setWeeklyEnabledDraft(e.target.checked)}
+                data-testid="autorun-weekly-enabled-checkbox"
+                className="accent-indigo-700 h-3.5 w-3.5"
+              />
+              <span>هفتگی KXGOLDW ($):</span>
+            </label>
+            <input
+              dir="ltr"
+              type="number"
+              min={1}
+              step="1"
+              value={weeklyBudgetDraft}
+              onChange={(e) => setWeeklyBudgetDraft(Math.max(1, Number(e.target.value) || 100))}
+              data-testid="autorun-weekly-budget-input"
+              className="h-7 w-16 rounded border border-indigo-300 bg-indigo-50/50 px-1.5 font-mono text-xs font-extrabold text-center ltr-num"
+            />
+            <span dir="ltr" className="text-[10px] font-mono font-bold text-slate-600 ltr-num">
+              (3/3=${weeklyBudgetDraft} · 2/3=${(weeklyBudgetDraft * 0.5).toFixed(0)})
+            </span>
+          </div>
+
+          <button
+            type="button"
+            onClick={handleSaveAutoPilotBudgets}
+            disabled={savingBudgets}
+            data-testid="autorun-save-budgets-btn"
+            className="h-8 px-3 rounded-lg bg-amber-600 hover:bg-amber-700 text-white text-xs font-extrabold inline-flex items-center gap-1.5 shadow-2xs transition disabled:opacity-50"
+          >
+            <Save className="h-3.5 w-3.5" />
+            <span>{savingBudgets ? 'در حال ذخیره...' : 'ذخیره بودجه روزانه و هفتگی'}</span>
+          </button>
+        </div>
       </div>
 
       {/* Deterministic Excel Tie-Break Banner (when UP == DOWN) */}
@@ -407,6 +584,7 @@ export const AutoRunTab: React.FC<Props> = ({
 
       {/* Box 2: Collapsible Kalshi 17:00 ET Barbell Targets, Live Board & Blotter */}
       <KalshiTargetLadderPanel
+        key={`tab2-kalshi-${budgetRefreshTick}`}
         kalshi={data?.kalshi_targets}
         profileId={data?.profile_id}
         chainId={activeChainId}

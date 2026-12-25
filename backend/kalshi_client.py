@@ -35,8 +35,76 @@ DEMO_PRIMARY_BASE_URL = "https://external-api.demo.kalshi.co/trade-api/v2"
 DEMO_FALLBACK_BASE_URL = "https://demo-api.kalshi.co/trade-api/v2"
 
 DEFAULT_PAPER_BANKROLL_USD = 1000.0
-DEFAULT_MAX_ORDER_USD = 50.0
-DEFAULT_MAX_DAILY_EXPOSURE_USD = 200.0
+DEFAULT_MAX_ORDER_USD = 100.0
+DEFAULT_MAX_DAILY_EXPOSURE_USD = 301.0
+
+GOLD_CLIENT_ORDER_ID_PREFIX = "gfp"
+GOLD_SERIES_PREFIXES: Tuple[str, ...] = ("KXGOLDD", "KXGOLDW")
+FORBIDDEN_FOREIGN_CLIENT_ORDER_PREFIXES: Tuple[str, ...] = ("sfp",)
+FORBIDDEN_FOREIGN_SERIES_PREFIXES: Tuple[str, ...] = ("KXSILVER",)
+
+
+def is_forbidden_foreign_client_order_id(client_order_id: Optional[str]) -> bool:
+    """Return True if `client_order_id` belongs to a foreign service (e.g. Silver `sfp` / `sfp-*`)."""
+    cid = str(client_order_id or "").strip().lower()
+    if not cid:
+        return False
+    return any(
+        cid == pref or cid.startswith(f"{pref}-") or cid.startswith(f"{pref}_")
+        for pref in FORBIDDEN_FOREIGN_CLIENT_ORDER_PREFIXES
+    )
+
+
+def is_gold_series_ticker(
+    ticker: Optional[str],
+    extra_allowed_prefixes: Optional[List[str]] = None,
+) -> bool:
+    """Return True iff `ticker` belongs to Gold Kalshi series (`KXGOLDD` / `KXGOLDW`) and NOT Silver."""
+    tkr = str(ticker or "").strip().upper()
+    if not tkr:
+        return False
+    if any(tkr.startswith(bad) for bad in FORBIDDEN_FOREIGN_SERIES_PREFIXES):
+        return False
+    allowed = list(GOLD_SERIES_PREFIXES)
+    if extra_allowed_prefixes:
+        for item in extra_allowed_prefixes:
+            clean_p = str(item or "").strip().upper()
+            if clean_p and not any(clean_p.startswith(bad) for bad in FORBIDDEN_FOREIGN_SERIES_PREFIXES):
+                if clean_p not in allowed:
+                    allowed.append(clean_p)
+    series_part = tkr.split("-", 1)[0]
+    return any(series_part == pref or tkr.startswith(f"{pref}-") for pref in allowed)
+
+
+def assert_gold_ticker_isolation(
+    ticker: Optional[str],
+    extra_allowed_prefixes: Optional[List[str]] = None,
+) -> str:
+    """Reject any non-Gold ticker (especially `KXSILVERD` / `KXSILVERW`) from executing or canceling in Gold."""
+    clean_ticker = str(ticker or "").strip()
+    if not clean_ticker:
+        raise ValueError("تیکر مارکت کالشی الزامی است.")
+    if not is_gold_series_ticker(clean_ticker, extra_allowed_prefixes=extra_allowed_prefixes):
+        raise ValueError(
+            f"ایزولاسیون حساب مشترک کالشی: تیکر '{clean_ticker}' متعلق به مارکت طلا (KXGOLDD / KXGOLDW) نیست و مسدود شد."
+        )
+    return clean_ticker
+
+
+def normalize_and_assert_gold_client_order_id(client_order_id: Optional[str]) -> str:
+    """Ensure every Gold order carries a `gfp-*` client_order_id and strictly block `sfp-*` IDs."""
+    raw_cid = str(client_order_id or "").strip()
+    if is_forbidden_foreign_client_order_id(raw_cid):
+        raise ValueError(
+            f"ایزولاسیون حساب مشترک کالشی: شناسه سفارش '{raw_cid}' متعلق به سرویس نقره (sfp) است و در سرویس طلا مجاز نیست."
+        )
+    if not raw_cid:
+        return f"{GOLD_CLIENT_ORDER_ID_PREFIX}-{uuid.uuid4().hex[:16]}"
+    low = raw_cid.lower()
+    if low == GOLD_CLIENT_ORDER_ID_PREFIX or low.startswith(f"{GOLD_CLIENT_ORDER_ID_PREFIX}-") or low.startswith(f"{GOLD_CLIENT_ORDER_ID_PREFIX}_"):
+        return raw_cid
+    return f"{GOLD_CLIENT_ORDER_ID_PREFIX}-{raw_cid}"
+
 
 STRATEGY4_ID = "strategy_4_adaptive_hybrid_freeroll"
 STRATEGY4_BADGE_FA = "🎯 هیبرید تطبیقی (14¢–62¢) + خروج Free-Roll"
@@ -599,9 +667,7 @@ def build_v2_event_order_payload(
       - Sell YES @ `tp_yes_cents`:    side="ask", price=f"{tp_yes_cents / 100.0:.4f}"
       - Sell NO  @ `tp_no_cents`:     side="bid", price=f"{(100 - tp_no_cents) / 100.0:.4f}"
     """
-    clean_ticker = (ticker or "").strip()
-    if not clean_ticker:
-        raise ValueError("تیکر مارکت کالشی الزامی است.")
+    clean_ticker = assert_gold_ticker_isolation(ticker)
     clean_action = (action or "buy").strip().lower()
     if clean_action not in ("buy", "sell"):
         raise ValueError(f"نوع عملیات سفارش نامعتبر است: {action}")
@@ -637,7 +703,7 @@ def build_v2_event_order_payload(
     if yes_basis_cents < 1 or yes_basis_cents > 99:
         raise ValueError("قیمت تبدیل‌شده پایه YES خارج از محدوده ۰.۰۱ تا ۰.۹۹ دلار است.")
 
-    cid = (client_order_id or "").strip() or f"gfp-{uuid.uuid4().hex[:16]}"
+    cid = normalize_and_assert_gold_client_order_id(client_order_id)
     payload: Dict[str, Any] = {
         "ticker": clean_ticker,
         "client_order_id": cid,
@@ -1128,6 +1194,28 @@ class KalshiTradingManager:
         self._public_cache: Dict[str, Tuple[float, Any]] = {}
         self._last_good_public_cache: Dict[str, Tuple[float, Any]] = {}
         self._http = httpx.Client(timeout=12.0, follow_redirects=True)
+        self._migrate_weekly_100_risk_caps_once()
+
+    def _migrate_weekly_100_risk_caps_once(self) -> None:
+        """
+        One-time non-destructive migration on existing `/app/data/kalshi_auth.json`:
+        upgrades `max_order_usd` (< 100 -> 100.0) and `max_daily_exposure_usd` (< 301 -> 301.0)
+        so $100 weekly `KXGOLDW` and concurrent $50 daily + $100 weekly orders are never blocked,
+        while preserving `api_key_id`, `private_key_pem`, `env`, and `paper_bankroll_usd` verbatim.
+        """
+        with self._lock:
+            if not self.auth_file.exists():
+                return
+            existing = self._load_saved_config_raw()
+            if not existing or existing.get("weekly_100_risk_caps_migrated"):
+                return
+            migrated = dict(existing)
+            cur_max_ord = float(migrated.get("max_order_usd") or 0.0)
+            cur_max_daily = float(migrated.get("max_daily_exposure_usd") or 0.0)
+            migrated["max_order_usd"] = round(max(cur_max_ord, DEFAULT_MAX_ORDER_USD), 2)
+            migrated["max_daily_exposure_usd"] = round(max(cur_max_daily, DEFAULT_MAX_DAILY_EXPOSURE_USD), 2)
+            migrated["weekly_100_risk_caps_migrated"] = True
+            self._write_saved_config_raw(migrated)
 
     # ---- Credential & Risk Configuration Persistence (0600 Permissions, Strict Redaction) ----
     def _load_saved_config_raw(self) -> Dict[str, Any]:
@@ -1324,6 +1412,7 @@ class KalshiTradingManager:
                 ),
                 2,
             ),
+            "weekly_100_risk_caps_migrated": True,
             "updated_at": datetime.datetime.now(datetime.timezone.utc).isoformat(),
         }
         self._write_saved_config_raw(updated)
@@ -1364,6 +1453,7 @@ class KalshiTradingManager:
                 "max_daily_exposure_usd": existing.get(
                     "max_daily_exposure_usd", DEFAULT_MAX_DAILY_EXPOSURE_USD
                 ),
+                "weekly_100_risk_caps_migrated": True,
                 "updated_at": datetime.datetime.now(datetime.timezone.utc).isoformat(),
             }
             self._write_saved_config_raw(cleaned)
@@ -3762,6 +3852,10 @@ class KalshiTradingManager:
             trades = self._load_paper_trades()
             total_today = 0.0
             for t in trades:
+                if not is_gold_series_ticker(t.get("ticker")) or is_forbidden_foreign_client_order_id(
+                    t.get("client_order_id")
+                ):
+                    continue
                 st = t.get("status")
                 if st not in ("open", "resting", "settled"):
                     continue
@@ -3901,8 +3995,9 @@ class KalshiTradingManager:
     ) -> Dict[str, Any]:
         """
         Return unified portfolio view (`GET /api/kalshi/portfolio`):
-        - Live Kalshi balance, unsettled positions (`GET /portfolio/positions?limit=100&settlement_status=unsettled`),
-          and resting orders (`GET /portfolio/orders?status=resting`) when API key is connected.
+        - Live Kalshi balance, unsettled Gold positions (`KXGOLDD` / `KXGOLDW` only),
+          and Gold resting orders (`gfp-*` / `KXGOLDD` / `KXGOLDW`, strictly excluding Silver `sfp-*` / `KXSILVER*`)
+          when API key is connected.
         - Reconciled Dry-Run paper trades & paper bankroll summary from `/app/data/kalshi_paper_trades.json`.
         """
         cfg = self._resolve_credentials_and_settings()
@@ -3928,6 +4023,8 @@ class KalshiTradingManager:
                 )
                 for mp in pos_raw.get("market_positions") or []:
                     tkr = str(mp.get("ticker") or "")
+                    if not is_gold_series_ticker(tkr, extra_allowed_prefixes=prefixes):
+                        continue
                     pos_qty = parse_fp_number(mp, "position_fp", "position")
                     if abs(pos_qty) < 1e-6:
                         continue
@@ -3943,9 +4040,7 @@ class KalshiTradingManager:
                     if "fees_paid_dollars" not in mp and "fees_paid" in mp:
                         fees_usd = round(fees_usd / 100.0, 2)
 
-                    is_gold = any(tkr.upper().startswith(pref) for pref in prefixes)
-                    if is_gold:
-                        gold_positions_count += 1
+                    gold_positions_count += 1
                     positions.append(
                         {
                             "ticker": tkr,
@@ -3955,7 +4050,7 @@ class KalshiTradingManager:
                             "market_exposure_dollars": round(exp_usd, 2),
                             "realized_pnl_dollars": round(realized_usd, 2),
                             "fees_paid_dollars": round(fees_usd, 2),
-                            "is_gold": is_gold,
+                            "is_gold": True,
                             "last_updated_ts": mp.get("last_updated_ts"),
                         }
                     )
@@ -3968,7 +4063,12 @@ class KalshiTradingManager:
                 )
                 for od in ord_raw.get("orders") or []:
                     if isinstance(od, dict):
-                        resting_orders.append(self._normalize_resting_order_dict(od))
+                        norm_od = self._normalize_resting_order_dict(od)
+                        if is_forbidden_foreign_client_order_id(norm_od.get("client_order_id")):
+                            continue
+                        if not is_gold_series_ticker(norm_od.get("ticker"), extra_allowed_prefixes=prefixes):
+                            continue
+                        resting_orders.append(norm_od)
             except Exception as exc:
                 live_error = str(exc)
 
@@ -4128,6 +4228,10 @@ class KalshiTradingManager:
             tkr_up = tkr.upper()
             ev_up = str(no_item.get("event_ticker") or "").strip().upper()
             if not oid or not tkr:
+                continue
+            if is_forbidden_foreign_client_order_id(no_item.get("client_order_id")):
+                continue
+            if not is_gold_series_ticker(tkr):
                 continue
             if oid in excl_oids or tkr_up in excl_tkrs:
                 continue
@@ -6130,7 +6234,20 @@ class KalshiTradingManager:
 
         params: Optional[Dict[str, Any]] = None
         if market_ticker and market_ticker.strip():
-            params = {"market_ticker": market_ticker.strip()}
+            clean_mkt_tkr = assert_gold_ticker_isolation(market_ticker)
+            params = {"market_ticker": clean_mkt_tkr}
+        else:
+            # Shared-account safety guard when `market_ticker` is omitted: inspect order metadata before DELETE
+            st_check = self.fetch_order_status(oid)
+            raw_ord = st_check.get("raw") if isinstance(st_check.get("raw"), dict) else {}
+            st_tkr = str(raw_ord.get("ticker") or "").strip()
+            st_cid = str(raw_ord.get("client_order_id") or "").strip()
+            if is_forbidden_foreign_client_order_id(st_cid):
+                raise ValueError(
+                    f"ایزولاسیون حساب مشترک کالشی: لغو سفارش متعلق به سرویس نقره ('{st_cid}') در سرویس طلا مسدود شد."
+                )
+            if st_tkr:
+                assert_gold_ticker_isolation(st_tkr)
 
         resp = self._request_kalshi(
             method="DELETE",

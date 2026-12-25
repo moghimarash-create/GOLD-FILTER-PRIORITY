@@ -238,7 +238,7 @@ export const DailyReportTab: React.FC<Props> = ({
     enabled: false,
     execution_mode: 'DRY_RUN',
     daily_enabled: true,
-    weekly_enabled: false,
+    weekly_enabled: true,
     daily_chain_id: 'ens_ref3_aligned',
     weekly_chain_id: 'weekly_ens_ref3_aligned',
     entry_window_start_et: '20:00',
@@ -247,9 +247,11 @@ export const DailyReportTab: React.FC<Props> = ({
     min_consensus_level: 'CAUTIOUS',
     min_net_edge_cents: 2.0,
     max_budget_usd: 50.0,
+    weekly_max_budget_usd: 100.0,
     consensus_sizing_enabled: true,
     auto_tp_enabled: false,
     auto_sync_sheets: true,
+    auto_price_sync_enabled: true,
     anchor_two_tranche_enabled: true,
     tranche1_weight: 0.6,
     anti_chase_max_atr: 0.6,
@@ -274,6 +276,7 @@ export const DailyReportTab: React.FC<Props> = ({
   const [isSavingConfig, setIsSavingConfig] = useState<boolean>(false);
   const [isRunningNow, setIsRunningNow] = useState<boolean>(false);
   const [isReconciling, setIsReconciling] = useState<boolean>(false);
+  const [isSyncingPrices, setIsSyncingPrices] = useState<boolean>(false);
   const [isExporting, setIsExporting] = useState<boolean>(false);
   const [isLoadingReports, setIsLoadingReports] = useState<boolean>(false);
   const [deletingReportId, setDeletingReportId] = useState<string | null>(null);
@@ -421,6 +424,20 @@ export const DailyReportTab: React.FC<Props> = ({
       notify(err instanceof Error ? err.message : 'خطا در همگام‌سازی پوزیشن‌ها', true);
     } finally {
       setIsReconciling(false);
+    }
+  };
+
+  const handleSyncPrices = async () => {
+    setIsSyncingPrices(true);
+    try {
+      const res = await api.syncGoldPrices({ force: true });
+      await fetchStatus(false);
+      await fetchReports();
+      notify(res.message);
+    } catch (err: unknown) {
+      notify(err instanceof Error ? err.message : 'خطا در تسویه قیمت ۱۷:۰۰ نیویورک طلا', true);
+    } finally {
+      setIsSyncingPrices(false);
     }
   };
 
@@ -1098,14 +1115,14 @@ export const DailyReportTab: React.FC<Props> = ({
             </div>
           </div>
 
-          {/* Col 4: Min Net Edge, Max Budget, 2-Tranche & Anti-Chase Safety Switches */}
+          {/* Col 4: Min Net Edge, Daily $50 & Weekly $100 Budgets, 2-Tranche & Auto Price Sync Switches */}
           <div className="rounded-xl border border-slate-200 bg-slate-50/80 p-3 space-y-2.5">
-            <div className="font-extrabold text-slate-900">۴. بودجه، ۲ قسط لنگرمحور و محافظ ATR</div>
+            <div className="font-extrabold text-slate-900">۴. بودجه روزانه/هفتگی، ۲ قسط و محافظ ATR</div>
 
-            <div className="grid grid-cols-2 gap-2">
+            <div className="grid grid-cols-3 gap-1.5">
               <div>
                 <label className="block text-[10px] font-bold text-slate-600 mb-0.5">
-                  Min Net Edge (¢)
+                  Min Edge (¢)
                 </label>
                 <input
                   dir="ltr"
@@ -1126,8 +1143,8 @@ export const DailyReportTab: React.FC<Props> = ({
               </div>
 
               <div>
-                <label className="block text-[10px] font-bold text-slate-600 mb-0.5">
-                  سقف بودجه سبد ($)
+                <label className="block text-[10px] font-bold text-sky-900 mb-0.5">
+                  روزانه KXGOLDD ($)
                 </label>
                 <input
                   dir="ltr"
@@ -1142,7 +1159,28 @@ export const DailyReportTab: React.FC<Props> = ({
                     }))
                   }
                   data-testid="autopilot-max-budget-input"
-                  className="h-8 w-full rounded-lg border border-slate-300 bg-white px-2 font-mono text-xs font-extrabold text-center ltr-num"
+                  className="h-8 w-full rounded-lg border border-sky-300 bg-white px-2 font-mono text-xs font-extrabold text-center ltr-num"
+                />
+              </div>
+
+              <div>
+                <label className="block text-[10px] font-bold text-indigo-900 mb-0.5">
+                  هفتگی KXGOLDW ($)
+                </label>
+                <input
+                  dir="ltr"
+                  type="number"
+                  min={1}
+                  step="1"
+                  value={configDraft.weekly_max_budget_usd ?? 100}
+                  onChange={(e) =>
+                    setConfigDraft((prev) => ({
+                      ...prev,
+                      weekly_max_budget_usd: Math.max(1, Number(e.target.value) || 100),
+                    }))
+                  }
+                  data-testid="autopilot-weekly-max-budget-input"
+                  className="h-8 w-full rounded-lg border border-indigo-300 bg-white px-2 font-mono text-xs font-extrabold text-center ltr-num"
                 />
               </div>
             </div>
@@ -1242,7 +1280,23 @@ export const DailyReportTab: React.FC<Props> = ({
                   }
                   className="accent-emerald-600 h-3.5 w-3.5"
                 />
-                <span>ضریب سایز هوشمند توافق (1.00x / 0.80x / 0.50x)</span>
+                <span>ضریب سایز هوشمند توافق (روزانه $50/$25 · هفتگی $100/$50)</span>
+              </label>
+
+              <label className="flex items-center gap-1.5 font-bold text-emerald-950 cursor-pointer">
+                <input
+                  type="checkbox"
+                  checked={configDraft.auto_price_sync_enabled ?? true}
+                  onChange={(e) =>
+                    setConfigDraft((prev) => ({
+                      ...prev,
+                      auto_price_sync_enabled: e.target.checked,
+                    }))
+                  }
+                  data-testid="autopilot-auto-price-sync-checkbox"
+                  className="accent-emerald-600 h-3.5 w-3.5"
+                />
+                <span>آپدیت خودکار روزانه قیمت طلا (GC=F · ۱۷:۰۵ / ۱۷:۲۰ / ۱۸:۰۰ NY)</span>
               </label>
 
               <label className="flex items-center gap-1.5 font-bold text-slate-800 cursor-pointer">
@@ -1284,7 +1338,7 @@ export const DailyReportTab: React.FC<Props> = ({
           </div>
         </div>
 
-        {/* Save & Run Now Action Bar + Recent Scheduler Events */}
+        {/* Save & Run Now Action Bar + Price Sync Status + Recent Scheduler Events */}
         <div className="flex flex-wrap items-center justify-between gap-2.5 pt-2 border-t border-slate-200">
           <div className="flex flex-wrap items-center gap-2">
             <button
@@ -1308,10 +1362,38 @@ export const DailyReportTab: React.FC<Props> = ({
               <Play className="h-4 w-4" />
               <span>{isRunningNow ? 'در حال اجرای بررسی...' : '⚡ اجرای فوری بررسی الان'}</span>
             </button>
+
+            <button
+              type="button"
+              onClick={handleSyncPrices}
+              disabled={isSyncingPrices}
+              data-testid="autopilot-sync-prices-btn"
+              className="h-9 px-3.5 rounded-lg border border-emerald-400 bg-emerald-50 hover:bg-emerald-100 text-emerald-950 text-xs font-extrabold inline-flex items-center gap-1.5 shadow-2xs disabled:opacity-50"
+            >
+              <RefreshCw className={`h-3.5 w-3.5 text-emerald-700 ${isSyncingPrices ? 'animate-spin' : ''}`} />
+              <span>{isSyncingPrices ? 'در حال تسویه...' : '⚡ تسویه قیمت ۱۷:۰۰ NY (GC=F)'}</span>
+            </button>
           </div>
 
-          <div className="text-[11px] text-slate-600 font-semibold">
-            قفل ضدتکرار قطعی فعال است: هر رویداد کالشی حداکثر یک‌بار در روز هدف معامله می‌شود.
+          <div className="flex flex-wrap items-center gap-2 text-[11px] text-slate-700 font-semibold">
+            {statusData?.price_sync && (
+              <span
+                data-testid="autopilot-price-sync-indicator"
+                className="px-2.5 py-1 rounded-md border border-emerald-300 bg-emerald-50 text-emerald-950 font-bold"
+              >
+                آخرین تسویه قیمت طلا (<span className="font-mono">GC=F 17:00 NY</span>):{' '}
+                <span dir="ltr" className="font-mono font-extrabold ltr-num">
+                  {statusData.price_sync.last_settled_date || '—'}
+                </span>
+                {statusData.price_sync.last_settled_close
+                  ? ` ($${formatPrice(statusData.price_sync.last_settled_close)})`
+                  : ''}
+                {statusData.price_sync.last_success_et
+                  ? ` · آپدیت: ${statusData.price_sync.last_success_et}`
+                  : ''}
+              </span>
+            )}
+            <span>قفل ضدتکرار قطعی (gfp): هر رویداد کالشی حداکثر یک‌بار معامله می‌شود.</span>
           </div>
         </div>
 

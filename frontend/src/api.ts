@@ -21,6 +21,8 @@ import {
   ManualDayResponse,
   ManualFilterInput,
   OptimizerResponse,
+  PriceSyncResponse,
+  PriceSyncStatus,
   PriorityChain,
   TimeframeMode,
   WeeklyScheduleResponse,
@@ -77,9 +79,29 @@ export const api = {
     active_profile_id: string;
     profiles: DatasetProfile[];
     active_audit: DatasetAudit | null;
+    price_sync?: PriceSyncStatus | null;
     has_service_account_env: boolean;
   }> {
     return requestJson('/api/profiles');
+  },
+
+  getPriceSyncStatus(profile_id?: string): Promise<{
+    ok: boolean;
+    profile_id: string;
+    price_sync: PriceSyncStatus;
+  }> {
+    const qs = profile_id ? `?profile_id=${encodeURIComponent(profile_id)}` : '';
+    return requestJson(`/api/prices/status${qs}`);
+  },
+
+  syncGoldPrices(payload?: {
+    profile_id?: string;
+    force?: boolean;
+  }): Promise<PriceSyncResponse> {
+    return requestJson('/api/prices/sync', {
+      method: 'POST',
+      body: JSON.stringify(payload ?? { force: true }),
+    });
   },
 
   activateProfile(profile_id: string): Promise<{
@@ -129,6 +151,7 @@ export const api = {
     ok: boolean;
     message: string;
     audit: DatasetAudit;
+    price_sync?: PriceSyncStatus | null;
     profile: DatasetProfile;
   }> {
     return requestJson(`/api/datasets/${encodeURIComponent(profile_id)}/sync`, {

@@ -1297,6 +1297,54 @@ export interface KalshiOrderbookResponse {
 export type AutoPilotExecutionMode = 'DRY_RUN' | 'LIVE';
 export type AutoPilotMinConsensus = 'ANY' | 'CAUTIOUS' | 'STRONG' | 'FULL';
 
+export interface PriceSyncStatus {
+  enabled: boolean;
+  ticker: string;
+  session_rule: string;
+  schedule_slots_et: string[];
+  settled_cutoff_date: string;
+  up_to_date: boolean;
+  needs_sync: boolean;
+  settled_rows: number;
+  pending_rows: number;
+  last_settled_date: string | null;
+  last_settled_close: number | null;
+  first_pending_date: string | null;
+  weekly_settled_rows: number;
+  last_settled_week: string | null;
+  first_pending_week: string | null;
+  last_sync_utc: string | null;
+  last_sync_et: string | null;
+  last_success_utc: string | null;
+  last_success_et: string | null;
+  last_trigger: string | null;
+  last_newly_settled_dates: string[];
+  last_pruned_holiday_dates: string[];
+  last_error: string | null;
+}
+
+export interface PriceSyncResponse {
+  ok: boolean;
+  updated: boolean;
+  newly_settled_count: number;
+  newly_settled_dates: string[];
+  newly_settled_rows: Array<{
+    date: string;
+    open_price: number;
+    close_price: number;
+    price_change: number;
+    return_pct: number;
+    actual_dir: string;
+  }>;
+  pruned_holiday_dates: string[];
+  settled_cutoff_date: string;
+  message: string;
+  price_sync: PriceSyncStatus;
+  profile_id?: string;
+  audit?: DatasetAudit | null;
+  profile?: DatasetProfile;
+}
+
 export interface AutoPilotConfig {
   enabled: boolean;
   execution_mode: AutoPilotExecutionMode;
@@ -1314,17 +1362,20 @@ export interface AutoPilotConfig {
   max_ask_cents?: number;
   max_spread_cents?: number;
   max_budget_usd: number;
+  weekly_max_budget_usd?: number;
   consensus_sizing_enabled: boolean;
   maker_first_enabled?: boolean;
   auto_tp_enabled: boolean;
   runner_tp_cents?: number | null;
   auto_sync_sheets: boolean;
+  auto_price_sync_enabled?: boolean;
   anchor_two_tranche_enabled?: boolean;
   tranche1_weight?: number;
   anti_chase_max_atr?: number;
   gift_boost_atr?: number;
   phase2_anchor_migrated?: boolean;
   dual_pullback_v1_migrated?: boolean;
+  weekly_100_autopilot_migrated?: boolean;
 }
 
 export interface AutoPilotPhase2Telemetry {
@@ -1384,6 +1435,7 @@ export interface AutoPilotStatusResponse {
   strategy_id?: string;
   strategy_badge_fa?: string;
   config: AutoPilotConfig;
+  price_sync?: PriceSyncStatus | null;
   phase2_telemetry?: AutoPilotPhase2Telemetry | null;
   scheduler_running: boolean;
   kalshi_connected: boolean;

@@ -3441,7 +3441,7 @@ def test_autopilot_config_persistence_validation_and_live_without_key_rejected_4
         assert cfg0["enabled"] is False
         assert cfg0["execution_mode"] == "DRY_RUN"
         assert cfg0["daily_enabled"] is True
-        assert cfg0["weekly_enabled"] is False
+        assert cfg0["weekly_enabled"] is True
         assert cfg0["daily_chain_id"] == "ens_ref3_aligned"
         assert cfg0["weekly_chain_id"] == "weekly_ens_ref3_aligned"
         assert cfg0["entry_window_start_et"] == "20:00"
@@ -3449,12 +3449,15 @@ def test_autopilot_config_persistence_validation_and_live_without_key_rejected_4
         assert cfg0["anchor_two_tranche_enabled"] is True
         assert cfg0["auto_tp_enabled"] is False
         assert cfg0["dual_pullback_v1_migrated"] is True
+        assert cfg0["weekly_100_autopilot_migrated"] is True
+        assert cfg0["auto_price_sync_enabled"] is True
         assert cfg0["tranche1_weight"] == 0.60
         assert cfg0["anti_chase_max_atr"] == 0.60
         assert cfg0["gift_boost_atr"] == 0.25
         assert cfg0["min_consensus_level"] == "CAUTIOUS"
         assert cfg0["min_net_edge_cents"] == 2.0
         assert cfg0["max_budget_usd"] == 50.0
+        assert cfg0["weekly_max_budget_usd"] == 100.0
 
         # Requesting LIVE without connected Kalshi credentials must fail with HTTP 400
         r_live_bad = c.post(
@@ -4588,8 +4591,8 @@ def test_kalshi_max_daily_usd_200_persistence_and_html5_step_validation(tmp_path
     app = create_app(data_dir=data_dir)
     with TestClient(app) as c:
         st0 = c.get("/api/kalshi/status").json()
-        assert st0["max_daily_exposure_usd"] == 200.0
-        assert st0["max_order_usd"] == 50.0
+        assert st0["max_daily_exposure_usd"] == 301.0
+        assert st0["max_order_usd"] == 100.0
         assert st0["paper_bankroll_usd"] == 1000.0
 
         for daily_val in (50.0, 100.0, 200.0, 500.0):
@@ -5812,30 +5815,46 @@ def test_strategy4_backward_compatibility_with_legacy_2leg_reports_and_live_volu
         assert ap_st["config"]["enabled"] is True
         assert ap_st["config"]["execution_mode"] == "LIVE"
         assert ap_st["config"]["max_budget_usd"] == 50.0
+        assert ap_st["config"]["weekly_max_budget_usd"] == 100.0
         assert ap_st["config"]["daily_enabled"] is True
+        assert ap_st["config"]["weekly_enabled"] is True
         assert ap_st["config"]["entry_window_start_et"] == "20:00"
         assert ap_st["config"]["entry_window_cutoff_et"] == "15:45"
         assert ap_st["config"]["anchor_two_tranche_enabled"] is True
         assert ap_st["config"]["phase2_anchor_migrated"] is True
         assert ap_st["config"]["auto_tp_enabled"] is False
         assert ap_st["config"]["dual_pullback_v1_migrated"] is True
+        assert ap_st["config"]["weekly_100_autopilot_migrated"] is True
 
         k_st = c.get("/api/kalshi/status").json()
         assert k_st["connected"] is True
         assert k_st["credential_source"] == "volume_file"
         assert k_st["env"] == "prod"
-        assert k_st["max_daily_exposure_usd"] == 200.0
-        # Verify kalshi_auth.json is byte-for-byte untouched and autopilot_config.json preserved all LIVE keys
-        assert _json.loads((vol_dir / "kalshi_auth.json").read_text(encoding="utf-8")) == auth_payload
+        assert k_st["max_order_usd"] == 100.0
+        assert k_st["max_daily_exposure_usd"] == 301.0
+        # Verify kalshi_auth.json preserved API key, PEM, env, dry_run, bankroll verbatim while upgrading caps once to 100/301
+        disk_auth = _json.loads((vol_dir / "kalshi_auth.json").read_text(encoding="utf-8"))
+        assert disk_auth["api_key_id"] == auth_payload["api_key_id"]
+        assert disk_auth["private_key_pem"] == auth_payload["private_key_pem"]
+        assert disk_auth["env"] == auth_payload["env"]
+        assert disk_auth["dry_run"] == auth_payload["dry_run"]
+        assert disk_auth["paper_bankroll_usd"] == auth_payload["paper_bankroll_usd"]
+        assert disk_auth["max_order_usd"] == 100.0
+        assert disk_auth["max_daily_exposure_usd"] == 301.0
+        assert disk_auth["weekly_100_risk_caps_migrated"] is True
         disk_ap = _json.loads((vol_dir / "autopilot_config.json").read_text(encoding="utf-8"))
         assert disk_ap["enabled"] is True
         assert disk_ap["execution_mode"] == "LIVE"
         assert disk_ap["max_budget_usd"] == 50.0
+        assert disk_ap["weekly_max_budget_usd"] == 100.0
+        assert disk_ap["daily_enabled"] is True
+        assert disk_ap["weekly_enabled"] is True
         assert disk_ap["entry_window_start_et"] == "20:00"
         assert disk_ap["anchor_two_tranche_enabled"] is True
         assert disk_ap["phase2_anchor_migrated"] is True
         assert disk_ap["auto_tp_enabled"] is False
         assert disk_ap["dual_pullback_v1_migrated"] is True
+        assert disk_ap["weekly_100_autopilot_migrated"] is True
 
         # 2) Legacy 2-leg report loads and exports `.xlsx` cleanly without NaN/Inf
         r_list = c.get("/api/reports/daily")
@@ -8750,5 +8769,737 @@ def test_dual_atm_pullback_v1_live_moved_resting_order_t3630_to_t3620_sync_and_1
         assert rep_exp["tranche_stage"] == "CYCLE_COMPLETE"
 
 
+def test_gold_price_sync_1700_ny_early_close_holiday_pruning_and_column_lock(
+    tmp_path: Path,
+) -> None:
+    """
+    Verifies Part 1 — Automatic Daily 17:00 America/New_York Gold (`GC=F`) Price Settlement Engine:
+      1) `parse_yahoo_1h_payload_to_1700_ny_closes` aggregates `17:00 NY -> 17:00 NY` sessions accurately,
+         rolling `>= 17:00 NY` bars into the next trading session and capturing early holiday closes
+         (such as `2026-12-24 13:00 EST` = `3646.7`).
+      2) `Open_Price(t) == Close_Price(t-1)` continuity, `DAILY PRIC (s03) == Price_Change (s91)`,
+         `Return_Pct`, and `Actual_Dir` match the Gold dataset conventions to 3 decimals.
+      3) Zero-candle full-market holidays (`2026-12-25` Christmas Day) are pruned and their `WEEKLY` row
+         is recomputed as an exact `4D` raw-sum week (`2026-12-21..2026-12-24`), while future `2026-12-28+`
+         stays `PENDING`.
+      4) Zero touch (100% byte-for-byte preservation) on already-settled rows AND on all 88 non-price
+         columns (`s01..s02`, `s04..s88`, `s94` — astrological, Decan, 4-digit `GEO-FIG`, Gematria).
+      5) `preserve_settled_prices_across_sheet_sync` blocks stale Google Sheet syncs from downgrading
+         newly-settled candles back to `PENDING` or re-inserting pruned zero-candle holidays.
+    """
+    import datetime as _dt
+    from zoneinfo import ZoneInfo as _ZI
+    import pyarrow.parquet as _pq
+
+    from backend.ingestion import rows_to_parquet
+    from backend.main import create_app
+    from backend.price_sync import (
+        GoldPriceSyncManager,
+        is_cme_gold_full_holiday,
+        parse_yahoo_1h_payload_to_1700_ny_closes,
+        preserve_settled_prices_across_sheet_sync,
+        resolve_1700_ny_settled_cutoff,
+    )
+    from backend.schema import COLUMNS_94
+
+    ny = _ZI("America/New_York")
+
+    # 1) Verify 17:00 NY cutoff & CME holiday helper
+    assert is_cme_gold_full_holiday(_dt.date(2026, 12, 25)) is True
+    assert is_cme_gold_full_holiday(_dt.date(2027, 1, 1)) is True
+    assert is_cme_gold_full_holiday(_dt.date(2026, 12, 24)) is False
+    assert resolve_1700_ny_settled_cutoff(
+        _dt.datetime(2026, 12, 24, 16, 59, tzinfo=ny).astimezone(_dt.timezone.utc)
+    ) == _dt.date(2026, 12, 23)
+    assert resolve_1700_ny_settled_cutoff(
+        _dt.datetime(2026, 12, 24, 17, 5, tzinfo=ny).astimezone(_dt.timezone.utc)
+    ) == _dt.date(2026, 12, 24)
+
+    # 2) Verify `1h` Yahoo chart -> `17:00 America/New_York` session aggregation (including Dec 24 early close)
+    ts_dec23_1600 = int(_dt.datetime(2026, 12, 23, 16, 0, tzinfo=ny).timestamp())
+    ts_dec23_1800 = int(_dt.datetime(2026, 12, 23, 18, 0, tzinfo=ny).timestamp())  # rolls to Dec 24 session!
+    ts_dec24_1200 = int(_dt.datetime(2026, 12, 24, 12, 0, tzinfo=ny).timestamp())
+    ts_dec24_1300 = int(_dt.datetime(2026, 12, 24, 13, 0, tzinfo=ny).timestamp())  # early holiday close!
+    synthetic_yahoo_1h = {
+        "chart": {
+            "result": [
+                {
+                    "timestamp": [ts_dec23_1600, ts_dec23_1800, ts_dec24_1200, ts_dec24_1300],
+                    "indicators": {"quote": [{"close": [3641.4, 3644.1, 3645.9, 3646.7]}]},
+                }
+            ]
+        }
+    }
+    parsed_sessions = parse_yahoo_1h_payload_to_1700_ny_closes(synthetic_yahoo_1h)
+    assert parsed_sessions[_dt.date(2026, 12, 23)] == 3641.4
+    assert parsed_sessions[_dt.date(2026, 12, 24)] == 3646.7
+    assert _dt.date(2026, 12, 25) not in parsed_sessions
+
+    # 3) Slice real Dec 2026..Jan 2027 rows (`4638..4655`) from `seeds/gold.parquet` into isolated test data_dir
+    seed_tbl = _pq.read_table("seeds/gold.parquet", columns=[c.str_col for c in COLUMNS_94])
+    cols_py = [seed_tbl[c.str_col].to_pylist() for c in COLUMNS_94]
+    header = [c.name for c in COLUMNS_94]
+    slice_rows = [
+        [str(cols_py[c_i][r_i] or "") for c_i in range(94)]
+        for r_i in range(4638, 4656)
+    ]
+
+    data_dir = tmp_path / "gold_price_sync_vol"
+    ds_dir = data_dir / "datasets"
+    ds_dir.mkdir(parents=True, exist_ok=True)
+    pq_path = ds_dir / "gold.parquet"
+    rows_to_parquet([header, *slice_rows], pq_path, source_label="unit_test_seed_slice")
+
+    # Record pre-sync non-price columns for every daily row so we can assert 100% byte-for-byte lock
+    price_col_indices = {2, 88, 89, 90, 91, 92}  # 0-based for s03, s89..s93
+    before_daily_non_price = {}
+    before_settled_full = {}
+    for row in slice_rows:
+        if row[0] not in ("WEEKLY", "MONTHLY", ""):
+            d_key = row[20]
+            before_daily_non_price[d_key] = [
+                row[idx] for idx in range(94) if idx not in price_col_indices
+            ]
+            if row[92] in ("UP", "DOWN"):
+                before_settled_full[d_key] = list(row)
+
+    mock_gcf_closes = {
+        _dt.date(2026, 12, 17): 3664.5,
+        _dt.date(2026, 12, 18): 3677.9,
+        _dt.date(2026, 12, 21): 3655.2,
+        _dt.date(2026, 12, 22): 3628.8,
+        _dt.date(2026, 12, 23): 3641.4,
+        _dt.date(2026, 12, 24): 3646.7,
+        # Zero bars for 2026-12-25 (Christmas full closure)
+    }
+
+    app = create_app(data_dir=data_dir)
+    # Attach deterministic mock fetcher to app.state.price_sync
+    app.state.price_sync._fetch_closes_fn = lambda from_d, now_utc=None: dict(mock_gcf_closes)
+
+    now_dec25_evening = _dt.datetime(2026, 12, 25, 18, 10, tzinfo=ny).astimezone(_dt.timezone.utc)
+    with TestClient(app) as c:
+        st_before = app.state.price_sync.get_status(now_utc=now_dec25_evening)
+        assert st_before["last_settled_date"] == "2026-12-16"
+        assert st_before["first_pending_date"] == "2026-12-17"
+        assert st_before["needs_sync"] is True
+
+        sync_res = app.state.price_sync.sync_pending_prices(
+            now_utc=now_dec25_evening,
+            trigger_source="TEST_DEC25_SYNC",
+        )
+        assert sync_res["ok"] is True
+        assert sync_res["updated"] is True
+        assert sync_res["newly_settled_dates"] == [
+            "2026-12-17",
+            "2026-12-18",
+            "2026-12-21",
+            "2026-12-22",
+            "2026-12-23",
+            "2026-12-24",
+        ]
+        assert sync_res["pruned_holiday_dates"] == ["2026-12-25"]
+        assert sync_res["price_sync"]["last_settled_date"] == "2026-12-24"
+        assert sync_res["price_sync"]["last_settled_close"] == 3646.7
+        assert sync_res["price_sync"]["first_pending_date"] == "2026-12-28"
+        assert sync_res["price_sync"]["up_to_date"] is True
+
+        # Also exercise `POST /api/prices/sync` & `GET /api/prices/status`
+        r_api_st = c.get("/api/prices/status")
+        assert r_api_st.status_code == 200
+        assert r_api_st.json()["ok"] is True
+        assert r_api_st.json()["price_sync"]["last_settled_date"] == "2026-12-24"
+        r_api_sync = c.post("/api/prices/sync", json={"force": True})
+        assert r_api_sync.status_code == 200
+        assert r_api_sync.json()["ok"] is True
+        assert r_api_sync.json()["price_sync"]["last_settled_date"] == "2026-12-24"
+
+    # 4) Inspect resulting Parquet for continuity, 4D WEEKLY raw sum, and 100% 88-column non-price lock
+    after_tbl = _pq.read_table(
+        pq_path,
+        columns=[*[col.str_col for col in COLUMNS_94], "is_daily", "is_weekly", "norm_date", "trading_days_count"],
+    )
+    after_cols = [after_tbl[col.str_col].to_pylist() for col in COLUMNS_94]
+    is_d_list = after_tbl["is_daily"].to_pylist()
+    is_w_list = after_tbl["is_weekly"].to_pylist()
+    nd_list = after_tbl["norm_date"].to_pylist()
+    td_cnt_list = after_tbl["trading_days_count"].to_pylist()
+
+    assert "2026-12-25" not in [nd_list[i] for i in range(after_tbl.num_rows) if is_d_list[i]]
+
+    prev_close = None
+    found_dec24_weekly = False
+    for i in range(after_tbl.num_rows):
+        row_after = [str(after_cols[c_i][i] or "") for c_i in range(94)]
+        nd = str(nd_list[i] or "")
+        if is_d_list[i]:
+            # All 88 non-price columns (astrological, Decan, GEO-FIG, Gematria) must match 100% byte-for-byte!
+            after_non_price = [row_after[idx] for idx in range(94) if idx not in price_col_indices]
+            assert after_non_price == before_daily_non_price[nd], f"Non-price column mutated on {nd}"
+            if nd in before_settled_full:
+                assert row_after == before_settled_full[nd], f"Already-settled row mutated on {nd}"
+
+            if row_after[92] in ("UP", "DOWN"):
+                op_v = float(row_after[88])
+                cl_v = float(row_after[89])
+                ch_v = float(row_after[90])
+                if prev_close is not None:
+                    assert op_v == pytest.approx(prev_close, abs=1e-6)
+                if nd >= "2026-12-17":
+                    assert float(row_after[2]) == pytest.approx(ch_v, abs=1e-6)
+                    assert ch_v == pytest.approx(round(cl_v - op_v, 3), abs=1e-6)
+                prev_close = cl_v
+            else:
+                assert nd >= "2026-12-28"
+                assert row_after[92] == "PENDING"
+        elif is_w_list[i] and nd == "2026-12-24":
+            found_dec24_weekly = True
+            assert td_cnt_list[i] == 4
+            assert row_after[22] == "4D"
+            assert row_after[1] == "2026-12-21..2026-12-24"
+            assert float(row_after[88]) == pytest.approx(3677.9, abs=1e-6)
+            assert float(row_after[89]) == pytest.approx(3646.7, abs=1e-6)
+            assert float(row_after[90]) == pytest.approx(-31.2, abs=1e-6)
+            assert row_after[92] == "DOWN"
+
+    assert found_dec24_weekly is True
+
+    # 5) Stale Google Sheet sync protection: feeding the old un-settled sheet rows must NOT overwrite settled prices
+    protected_sheet_rows, preserved_cnt = preserve_settled_prices_across_sheet_sync(
+        pq_path,
+        [header, *slice_rows],
+    )
+    assert preserved_cnt >= 6
+    protected_dates = [r[20] for r in protected_sheet_rows[1:] if r[0] not in ("WEEKLY", "MONTHLY", "")]
+    assert "2026-12-25" not in protected_dates
+    dec24_row = next(r for r in protected_sheet_rows[1:] if r[20] == "2026-12-24" and r[0] == "THURSDAY")
+    assert float(dec24_row[89]) == pytest.approx(3646.7, abs=1e-6)
+    assert dec24_row[92] == "UP"
+
+
+def test_scheduler_post_1700_ny_slots_and_pre_autopilot_price_sync(
+    tmp_path: Path,
+) -> None:
+    """
+    Verifies:
+      - `_maybe_run_auto_price_sync` runs automatically before AutoPilot evaluation when unsettled past
+        17:00 NY candles exist, and at scheduled post-close slots (`17:05`, `17:20`, `18:00 ET`) once per slot per day.
+      - `/api/health` exposes safe `price_sync` and `autopilot_summary` blocks reflecting `$50` daily + `$100` weekly
+        budgets and `$100` / `$301` Kalshi risk caps.
+    """
+    import datetime as _dt
+    from zoneinfo import ZoneInfo as _ZI
+    import pyarrow.parquet as _pq
+
+    from backend.ingestion import rows_to_parquet
+    from backend.main import create_app
+    from backend.schema import COLUMNS_94
+
+    ny = _ZI("America/New_York")
+    seed_tbl = _pq.read_table("seeds/gold.parquet", columns=[c.str_col for c in COLUMNS_94])
+    cols_py = [seed_tbl[c.str_col].to_pylist() for c in COLUMNS_94]
+    header = [c.name for c in COLUMNS_94]
+    slice_rows = [
+        [str(cols_py[c_i][r_i] or "") for c_i in range(94)]
+        for r_i in range(4638, 4656)
+    ]
+
+    data_dir = tmp_path / "sched_sync_vol"
+    (data_dir / "datasets").mkdir(parents=True, exist_ok=True)
+    rows_to_parquet([header, *slice_rows], data_dir / "datasets" / "gold.parquet", source_label="sched_test")
+
+    call_log = []
+
+    def _mock_fetch(from_d, now_utc=None):
+        call_log.append((from_d.isoformat(), now_utc.isoformat() if now_utc else None))
+        return {
+            _dt.date(2026, 12, 17): 3664.5,
+            _dt.date(2026, 12, 18): 3677.9,
+            _dt.date(2026, 12, 21): 3655.2,
+            _dt.date(2026, 12, 22): 3628.8,
+            _dt.date(2026, 12, 23): 3641.4,
+            _dt.date(2026, 12, 24): 3646.7,
+        }
+
+    app = create_app(data_dir=data_dir)
+    app.state.price_sync._fetch_closes_fn = _mock_fetch
+
+    with TestClient(app) as c:
+        ap = app.state.autopilot
+
+        # 1) Pre-AutoPilot evaluation at `2026-12-24 20:05 EST` catches up unsettled past candles automatically
+        t_pre = _dt.datetime(2026, 12, 24, 20, 5, tzinfo=ny).astimezone(_dt.timezone.utc)
+        res_pre = ap._maybe_run_auto_price_sync(
+            dt_now=t_pre,
+            cfg=ap.get_config(),
+            trigger_source="SCHEDULER",
+        )
+        assert res_pre is not None and res_pre["updated"] is True
+        assert res_pre["price_sync"]["last_settled_date"] == "2026-12-24"
+        assert len(call_log) == 1
+
+        # Calling again 1 minute later outside 17:05/17:20/18:00 slots when already up-to-date performs 0 network calls
+        t_pre_2 = _dt.datetime(2026, 12, 24, 20, 6, tzinfo=ny).astimezone(_dt.timezone.utc)
+        assert ap._maybe_run_auto_price_sync(
+            dt_now=t_pre_2,
+            cfg=ap.get_config(),
+            trigger_source="SCHEDULER",
+        ) is None
+        assert len(call_log) == 1
+
+        # 2) Post-17:00 NY scheduled slots (`17:05`, `17:20`, `18:00 ET`) fire once per slot per day
+        for hm, expected_count in (((17, 6), 2), ((17, 10), 2), ((17, 21), 3), ((18, 2), 4)):
+            t_slot = _dt.datetime(2026, 12, 28, hm[0], hm[1], tzinfo=ny).astimezone(_dt.timezone.utc)
+            ap._maybe_run_auto_price_sync(
+                dt_now=t_slot,
+                cfg=ap.get_config(),
+                trigger_source="SCHEDULER",
+            )
+            assert len(call_log) == expected_count
+
+        # 3) `/api/health` exposes `price_sync` + `autopilot_summary` with $50 daily / $100 weekly & $100/$301 caps
+        h = c.get("/api/health").json()
+        assert h["ok"] is True
+        assert h["service"] == "GOLD-FILTER-PRIORITY"
+        assert h["dataset"]["last_settled_date"] == "2026-12-24"
+        assert h["price_sync"]["last_settled_date"] == "2026-12-24"
+        assert h["price_sync"]["schedule_slots_et"] == ["17:05", "17:20", "18:00"]
+        assert h["autopilot_summary"]["daily_enabled"] is True
+        assert h["autopilot_summary"]["weekly_enabled"] is True
+        assert h["autopilot_summary"]["daily_budget_usd"] == 50.0
+        assert h["autopilot_summary"]["weekly_budget_usd"] == 100.0
+        assert h["autopilot_summary"]["max_order_usd"] == 100.0
+        assert h["autopilot_summary"]["max_daily_exposure_usd"] == 301.0
+
+
+def test_weekly_kxgoldw_100_live_autopilot_alongside_50_daily_and_silver_isolation(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """
+    Verifies Part 2 — Weekly Gold (`KXGOLDW`) AutoPilot ($100 Weekly / $50 Daily) & Gold/Silver Isolation:
+      1) `weekly_enabled=True`, `weekly_max_budget_usd=100.0` (`3/3 FULL` = $100, `2/3 CAUTIOUS` = $50)
+         and `max_budget_usd=50.0` (`3/3 FULL` = $50, `2/3 CAUTIOUS` = $25) execute simultaneously in `LIVE`
+         mode under `DUAL_ATM_PULLBACK_V1` without hitting risk caps (`max_order_usd=100.0`, `max_daily_exposure_usd=301.0`).
+      2) Every LIVE Gold order uses a `gfp-*` `client_order_id` and `KXGOLDD` / `KXGOLDW` ticker.
+      3) Strict shared-account isolation:
+         - `build_v2_event_order_payload` & `cancel_order` raise `ValueError` on `sfp-*` IDs or `KXSILVERD`/`KXSILVERW`.
+         - `_compute_today_exposure_usd`, `fetch_portfolio_blotter`, and `find_live_resting_buy_orders_for_event`
+           completely ignore `sfp-*` and `KXSILVERD`/`KXSILVERW` orders on the shared Kalshi account.
+    """
+    import datetime as _dt
+    import json as _json
+    from zoneinfo import ZoneInfo as _ZI
+    from cryptography.hazmat.primitives import serialization
+    from cryptography.hazmat.primitives.asymmetric import ed25519
+
+    from backend.kalshi_client import (
+        assert_gold_ticker_isolation,
+        build_v2_event_order_payload,
+        is_forbidden_foreign_client_order_id,
+        is_gold_series_ticker,
+        normalize_and_assert_gold_client_order_id,
+    )
+    from backend.main import create_app
+
+    ny = _ZI("America/New_York")
+
+    # 1) Unit-level Gold/Silver isolation guards
+    assert is_gold_series_ticker("KXGOLDD-26DEC2817-T3650") is True
+    assert is_gold_series_ticker("KXGOLDW-27JAN0217-T3660") is True
+    assert is_gold_series_ticker("KXSILVERD-26DEC2817-T30.50") is False
+    assert is_gold_series_ticker("KXSILVERW-27JAN0217-T31.00") is False
+    assert is_forbidden_foreign_client_order_id("sfp-weekly-12345") is True
+    assert is_forbidden_foreign_client_order_id("gfp-weekly-12345") is False
+    assert normalize_and_assert_gold_client_order_id("abc123").startswith("gfp-")
+
+    with pytest.raises(ValueError):
+        assert_gold_ticker_isolation("KXSILVERW-27JAN0217-T31.00")
+    with pytest.raises(ValueError):
+        normalize_and_assert_gold_client_order_id("sfp-silver-order-001")
+    with pytest.raises(ValueError):
+        build_v2_event_order_payload(
+            ticker="KXSILVERD-26DEC2817-T30.50",
+            action="buy",
+            outcome="YES",
+            count=10,
+            price_cents=48,
+        )
+    with pytest.raises(ValueError):
+        build_v2_event_order_payload(
+            ticker="KXGOLDW-27JAN0217-T3650",
+            action="buy",
+            outcome="YES",
+            count=10,
+            price_cents=48,
+            client_order_id="sfp-cross-account-bug",
+        )
+
+    # 2) Simulate persistent `/app/data` volume with existing pre-migration LIVE `kalshi_auth.json` ($50/$200)
+    #    and `autopilot_config.json` (`weekly_enabled=False`, `max_budget_usd=50.0`)
+    vol_dir = tmp_path / "live_weekly_100_vol"
+    vol_dir.mkdir(parents=True, exist_ok=True)
+    priv = ed25519.Ed25519PrivateKey.generate()
+    pem_str = priv.private_bytes(
+        encoding=serialization.Encoding.PEM,
+        format=serialization.PrivateFormat.PKCS8,
+        encryption_algorithm=serialization.NoEncryption(),
+    ).decode("utf-8")
+
+    (vol_dir / "kalshi_auth.json").write_text(
+        _json.dumps(
+            {
+                "api_key_id": "live-gold-shared-kalshi-key",
+                "private_key_pem": pem_str,
+                "env": "prod",
+                "dry_run": False,
+                "max_order_usd": 50.0,
+                "max_daily_exposure_usd": 200.0,
+                "paper_bankroll_usd": 1000.0,
+            }
+        ),
+        encoding="utf-8",
+    )
+    (vol_dir / "autopilot_config.json").write_text(
+        _json.dumps(
+            {
+                "enabled": True,
+                "execution_mode": "LIVE",
+                "daily_enabled": True,
+                "weekly_enabled": False,
+                "daily_chain_id": "ens_ref3_aligned",
+                "weekly_chain_id": "weekly_ens_ref3_aligned",
+                "entry_window_start_et": "20:00",
+                "entry_window_cutoff_et": "15:45",
+                "max_budget_usd": 50.0,
+                "consensus_sizing_enabled": True,
+                "maker_first_enabled": False,
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    app = create_app(data_dir=vol_dir)
+    with TestClient(app) as c:
+        ap = app.state.autopilot
+        km = ap.kalshi_manager
+
+        # Confirm one-time non-destructive startup migrations upgraded caps to $100 / $301 and weekly to $100 LIVE
+        assert km.get_public_status()["max_order_usd"] == 100.0
+        assert km.get_public_status()["max_daily_exposure_usd"] == 301.0
+        cfg_now = ap.get_config()
+        assert cfg_now["enabled"] is True
+        assert cfg_now["execution_mode"] == "LIVE"
+        assert cfg_now["daily_enabled"] is True
+        assert cfg_now["weekly_enabled"] is True
+        assert cfg_now["max_budget_usd"] == 50.0
+        assert cfg_now["weekly_max_budget_usd"] == 100.0
+
+        # Configure mock Kalshi v2 exchange that ALSO holds active Silver (`sfp-*`, `KXSILVERD`, `KXSILVERW`)
+        # orders ($240 of Silver exposure today!) on the shared Kalshi account
+        today_utc_prefix = _dt.datetime(2026, 12, 28, 14, 0, tzinfo=_dt.timezone.utc).strftime("%Y-%m-%d")
+        shared_account_orders = [
+            {
+                "order_id": "silver-ord-1",
+                "client_order_id": "sfp-20261228-leg1",
+                "ticker": "KXSILVERD-26DEC2817-T30.50",
+                "action": "buy",
+                "side": "yes",
+                "status": "executed",
+                "count": 200,
+                "fill_count": 200,
+                "remaining_count": 0,
+                "yes_price": 50,
+                "created_time": f"{today_utc_prefix}T13:40:00Z",
+            },
+            {
+                "order_id": "silver-ord-2",
+                "client_order_id": "sfp-20270102-weekly-leg2",
+                "ticker": "KXSILVERW-27JAN0217-T30.00",
+                "action": "buy",
+                "side": "yes",
+                "status": "resting",
+                "count": 300,
+                "fill_count": 0,
+                "remaining_count": 300,
+                "yes_price": 45,
+                "created_time": f"{today_utc_prefix}T13:41:00Z",
+            },
+        ]
+        shared_account_positions = [
+            {"ticker": "KXSILVERD-26DEC2817-T30.50", "position": 200, "market_exposure": 10000},
+            {"ticker": "KXGOLDW-27JAN0117-T3650", "position": 110, "market_exposure": 5500},
+        ]
+        posted_gold_orders = []
+
+        def _fake_auth_req(method: str, endpoint_path: str, params=None, json_body=None, authenticated: bool = True, **kwargs):
+            if method == "GET" and endpoint_path.startswith("/portfolio/balance"):
+                return {"balance": 250000, "portfolio_value": 40000}
+            if method == "GET" and endpoint_path == "/portfolio/orders":
+                return {"orders": list(shared_account_orders)}
+            if method == "GET" and endpoint_path.startswith("/portfolio/positions"):
+                return {"market_positions": list(shared_account_positions)}
+            if method == "GET" and endpoint_path.startswith("/portfolio/fills"):
+                return {
+                    "fills": [
+                        {"ticker": "KXSILVERD-26DEC2817-T30.50", "client_order_id": "sfp-1", "count": 200},
+                        {"ticker": "KXGOLDW-27JAN0117-T3650", "client_order_id": "gfp-1", "count": 110},
+                    ]
+                }
+            if method == "POST" and "/orders" in endpoint_path:
+                body = dict(json_body or {})
+                posted_gold_orders.append(body)
+                tkr = str(body.get("ticker") or "")
+                cnt = int(float(body.get("count") or 0))
+                if body.get("price") is not None:
+                    px = int(round(float(body["price"]) * 100.0))
+                else:
+                    px = int(body.get("yes_price") or body.get("no_price") or 50)
+                # ATM ~50c fills immediately; pullback limit <= 45c rests on book
+                is_resting = px <= 45
+                oid = f"gold-live-oid-{len(posted_gold_orders)}"
+                rec = {
+                    "order_id": oid,
+                    "client_order_id": body.get("client_order_id"),
+                    "ticker": tkr,
+                    "action": "buy",
+                    "side": "yes",
+                    "status": "resting" if is_resting else "executed",
+                    "count": cnt,
+                    "fill_count": 0 if is_resting else cnt,
+                    "remaining_count": cnt if is_resting else 0,
+                    "fill_count_fp": "0.00" if is_resting else f"{cnt}.00",
+                    "remaining_count_fp": f"{cnt}.00" if is_resting else "0.00",
+                    "initial_count_fp": f"{cnt}.00",
+                    "yes_price": px,
+                    "no_price": 100 - px,
+                    "yes_price_dollars": f"{px / 100.0:.4f}",
+                    "no_price_dollars": f"{(100 - px) / 100.0:.4f}",
+                    "created_time": f"{today_utc_prefix}T14:05:00Z",
+                }
+                shared_account_orders.append(rec)
+                return {"order": rec}
+            if method == "DELETE":
+                raise AssertionError(f"Unexpected DELETE call during entry: {endpoint_path}")
+            return {}
+
+        monkeypatch.setattr(km, "_request_kalshi", _fake_auth_req)
+
+        # Verify Silver's $235 of shared-account orders contributes $0.00 to Gold's today exposure
+        # and never leaks into Gold's portfolio blotter or resting order finder!
+        assert km._compute_today_exposure_usd("live") == 0.0
+        blotter = km.fetch_portfolio_blotter()
+        assert len(blotter["positions"]) == 1
+        assert all(is_gold_series_ticker(p.get("ticker")) for p in blotter["positions"])
+        assert blotter["resting_orders"] == []
+        assert km.find_live_resting_buy_orders_for_event("KXSILVERW-27JAN0217", side="YES") == []
+        with pytest.raises(ValueError):
+            km.cancel_order("silver-ord-2", market_ticker="KXSILVERW-27JAN0217-T30.00")
+
+        # 3) Mock open Daily (`KXGOLDD-26DEC2817`, target `2026-12-28`) AND Weekly (`KXGOLDW-27JAN0117`, target `2027-01-01`)
+        #    Kalshi events with liquid 10-dollar T-strikes and run a single LIVE AutoPilot cycle!
+        def _mk_markets(ev_tkr: str, close_iso: str):
+            return [
+                {
+                    "ticker": f"{ev_tkr}-T3640",
+                    "event_ticker": ev_tkr,
+                    "status": "open",
+                    "strike_type": "greater",
+                    "floor_strike": 3640.0,
+                    "cap_strike": None,
+                    "close_time": close_iso,
+                    "yes_bid_dollars": "0.5900",
+                    "yes_ask_dollars": "0.6200",
+                    "no_bid_dollars": "0.3800",
+                    "no_ask_dollars": "0.4100",
+                    "volume_fp": "1500.00",
+                },
+                {
+                    "ticker": f"{ev_tkr}-T3650",
+                    "event_ticker": ev_tkr,
+                    "status": "open",
+                    "strike_type": "greater",
+                    "floor_strike": 3650.0,
+                    "cap_strike": None,
+                    "close_time": close_iso,
+                    "yes_bid_dollars": "0.4800",
+                    "yes_ask_dollars": "0.5000",
+                    "no_bid_dollars": "0.5000",
+                    "no_ask_dollars": "0.5200",
+                    "volume_fp": "2200.00",
+                },
+                {
+                    "ticker": f"{ev_tkr}-T3660",
+                    "event_ticker": ev_tkr,
+                    "status": "open",
+                    "strike_type": "greater",
+                    "floor_strike": 3660.0,
+                    "cap_strike": None,
+                    "close_time": close_iso,
+                    "yes_bid_dollars": "0.3600",
+                    "yes_ask_dollars": "0.3900",
+                    "no_bid_dollars": "0.6100",
+                    "no_ask_dollars": "0.6400",
+                    "volume_fp": "1400.00",
+                },
+            ]
+
+        daily_mkts = _mk_markets("KXGOLDD-26DEC2817", "2026-12-28T22:00:00Z")
+        weekly_mkts = _mk_markets("KXGOLDW-27JAN0117", "2027-01-01T22:00:00Z")
+        daily_ev = {
+            "event_ticker": "KXGOLDD-26DEC2817",
+            "series_ticker": "KXGOLDD",
+            "title": "Gold price on 2026-12-28",
+            "settlement_date": "2026-12-28",
+            "strike_date": "2026-12-28T22:00:00Z",
+        }
+        weekly_ev = {
+            "event_ticker": "KXGOLDW-27JAN0117",
+            "series_ticker": "KXGOLDW",
+            "title": "Gold weekly price on 2027-01-01",
+            "settlement_date": "2027-01-01",
+            "strike_date": "2027-01-01T22:00:00Z",
+        }
+
+        def _fake_discover(*, prof, pq_path, timeframe, now_utc):
+            if timeframe == "weekly":
+                return (weekly_ev, "2027-01-01", None)
+            return (daily_ev, "2026-12-28", None)
+
+        def _fake_cached_public_get(cache_key: str, endpoint_path: str, params=None, force_refresh: bool = False):
+            s_tkr = (params or {}).get("series_ticker")
+            if endpoint_path == "/events":
+                if s_tkr == "KXGOLDW":
+                    return {"events": [weekly_ev]}
+                if s_tkr == "KXGOLDD":
+                    return {"events": [daily_ev]}
+                return {"events": []}
+            if endpoint_path == "/markets":
+                if s_tkr == "KXGOLDW":
+                    return {"markets": weekly_mkts}
+                if s_tkr == "KXGOLDD":
+                    return {"markets": daily_mkts}
+                return {"markets": []}
+            if endpoint_path == "/events/KXGOLDW-27JAN0117":
+                return {"event": weekly_ev, "markets": weekly_mkts}
+            if endpoint_path == "/events/KXGOLDD-26DEC2817":
+                return {"event": daily_ev, "markets": daily_mkts}
+            if endpoint_path.startswith("/markets/") and not endpoint_path.endswith("/orderbook"):
+                tkr = endpoint_path.split("/markets/", 1)[1]
+                found = next((m for m in (*daily_mkts, *weekly_mkts) if m["ticker"] == tkr), None)
+                return {"market": found} if found else {}
+            return {}
+
+        def _fake_run_auto_for_target(*args, **kwargs):
+            t_date = kwargs.get("target_date") or "2026-12-28"
+            tf = kwargs.get("timeframe") or "daily"
+            spot_v = float(kwargs.get("live_implied_spot") or kwargs.get("custom_base_price") or 3650.0)
+            return {
+                "target_date": t_date,
+                "timeframe": tf,
+                "is_ensemble": True,
+                "predicted_dir": "UP",
+                "final_count": 10,
+                "up_count": 9,
+                "down_count": 1,
+                "win_rate_pct": 90.0,
+                "kalshi_targets": {
+                    "base_price": spot_v,
+                    "base_price_source": "kalshi_implied_spot",
+                    "predicted_dir": "UP",
+                    "win_prob": 0.90,
+                    "total_twins": 10,
+                    "win_twins": 9,
+                    "matched_deltas": [15.0, 18.0, 22.0, 25.0, 28.0, 32.0, 36.0, 40.0, 48.0, -6.0],
+                    "matched_pct_returns": [0.41, 0.49, 0.60, 0.68, 0.77, 0.88, 0.99, 1.10, 1.31, -0.16],
+                    "tp1": {"price": spot_v + 18.0, "delta": 18.0, "pct": 0.49},
+                    "tp2": {"price": spot_v + 28.0, "delta": 28.0, "pct": 0.77},
+                    "tp3": {"price": spot_v + 40.0, "delta": 40.0, "pct": 1.10},
+                    "adverse_bound": {"price": spot_v - 6.0, "delta": -6.0, "pct": -0.16},
+                },
+                "consensus_sizing": {
+                    "tier": "FULL",
+                    "vote_ratio_label": "3/3",
+                    "agree_count": 3,
+                    "total_members": 3,
+                    "effective_multiplier": 1.0,
+                    "barbell_split_label": "60/40",
+                },
+                "member_results": [],
+            }
+
+        monkeypatch.setattr(ap, "_discover_open_event_and_pending_target", _fake_discover)
+        monkeypatch.setattr(km, "_cached_public_get", _fake_cached_public_get)
+        monkeypatch.setattr(ap.smart_engine, "run_auto_for_target", _fake_run_auto_for_target)
+
+        # Monday 2026-12-28 09:05 EST: inside both Daily (`2026-12-28`) and Weekly (`2026-12-28..2027-01-01`) windows!
+        t_mon = _dt.datetime(2026, 12, 28, 9, 5, tzinfo=ny).astimezone(_dt.timezone.utc)
+        cycle_out = ap.run_once_sync(
+            ignore_time_window=False,
+            now_utc=t_mon,
+            trigger_source="SCHEDULER",
+        )
+        assert "daily" in cycle_out["timeframes"] and "weekly" in cycle_out["timeframes"]
+        assert len(posted_gold_orders) == 4  # 2 legs for Daily ($50) + 2 legs for Weekly ($100)
+
+        # Every single order sent by Gold has `gfp-*` client_order_id and `KXGOLDD` / `KXGOLDW` ticker
+        for ord_body in posted_gold_orders:
+            cid = str(ord_body.get("client_order_id") or "")
+            tkr = str(ord_body.get("ticker") or "")
+            assert cid.startswith("gfp-"), f"Missing gfp- prefix on {cid}"
+            assert not cid.startswith("sfp-")
+            assert is_gold_series_ticker(tkr), f"Non-Gold ticker {tkr}"
+
+        reps = c.get("/api/reports/daily").json()["reports"]
+        d_rep = next(r for r in reps if r["timeframe"] == "daily" and r["target_date"] == "2026-12-28")
+        w_rep = next(r for r in reps if r["timeframe"] == "weekly" and r["target_date"] == "2027-01-01")
+
+        assert d_rep["execution_mode"] == "LIVE"
+        assert d_rep["status"] == "OPEN"
+        assert d_rep["event_ticker"] == "KXGOLDD-26DEC2817"
+        d_total_committed = round(float(d_rep["total_cost_usd"]) + float(d_rep["committed_resting_cost_usd"]), 2)
+        assert 46.0 <= d_total_committed <= 50.0
+
+        assert w_rep["execution_mode"] == "LIVE"
+        assert w_rep["status"] == "OPEN"
+        assert w_rep["event_ticker"] == "KXGOLDW-27JAN0117"
+        assert w_rep["configured_chain_id"] == "weekly_ens_ref3_aligned"
+        assert w_rep["legs"][0]["ticker"] == "KXGOLDW-27JAN0117-T3650"
+        assert w_rep["legs"][1]["ticker"] == "KXGOLDW-27JAN0117-T3640"  # 1-bracket safer pullback for UP
+        assert w_rep["legs"][1]["leg_status"] == "RESTING"
+        assert w_rep["legs"][1]["cancel_after_et"] == "11:30"
+        assert w_rep["legs"][0]["auto_tp_cents"] is None
+        assert w_rep["legs"][1]["auto_tp_cents"] is None
+        w_total_committed = round(float(w_rep["total_cost_usd"]) + float(w_rep["committed_resting_cost_usd"]), 2)
+        assert 95.0 <= w_total_committed <= 100.0
+
+        # Also verify `2/3 CAUTIOUS` weekly sizing uses $50.0 (50% of $100.0 weekly base budget) via `main.py`
+        def _cautious_weekly_run(*args, **kwargs):
+            out = _fake_run_auto_for_target(*args, **kwargs)
+            out["consensus_sizing"] = {
+                "tier": "CAUTIOUS",
+                "vote_ratio_label": "2/3",
+                "agree_count": 2,
+                "total_members": 3,
+                "raw_multiplier": 0.5,
+                "effective_multiplier": 0.5,
+                "barbell_split_label": "50/50",
+            }
+            return out
+
+        monkeypatch.setattr(app.state.smart_engine if hasattr(app.state, "smart_engine") else ap.smart_engine, "run_auto_for_target", _cautious_weekly_run)
+        r_mkt_w_cautious = c.get(
+            "/api/kalshi/markets",
+            params={
+                "timeframe": "weekly",
+                "target_date": "2027-01-01",
+                "event_ticker": "KXGOLDW-27JAN0117",
+                "execution_mode": "live",
+            },
+        )
+        assert r_mkt_w_cautious.status_code == 200
+        bp_cautious = r_mkt_w_cautious.json()["barbell_recommendation"]
+        assert bp_cautious["recommended_budget_usd"] == 50.0
+        assert bp_cautious["total_cost_usd"] <= 50.0
 
 

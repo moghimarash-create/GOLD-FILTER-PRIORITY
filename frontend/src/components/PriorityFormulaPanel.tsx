@@ -25,6 +25,8 @@ import {
   ColumnSchemaItem,
   FormulaConsensusPayload,
   PriorityChain,
+  PriorityChainSavePayload,
+  PriorityChainSaveResponse,
   TimeframeMode,
   WeeklyScheduleResponse,
 } from '../types';
@@ -54,17 +56,7 @@ interface Props {
     min_samples?: number;
     order_mode?: 'priority' | 'largest_freq';
   }) => Promise<void>;
-  onSaveChain: (payload: {
-    chain_id?: string;
-    name?: string;
-    method_badge?: string;
-    order_mode?: 'priority' | 'largest_freq';
-    min_samples?: number;
-    max_cap?: number | null;
-    steps?: ChainStep[];
-    reset_defaults?: boolean;
-    delete_chain_id?: string;
-  }) => Promise<void>;
+  onSaveChain: (payload: PriorityChainSavePayload) => Promise<PriorityChainSaveResponse | void>;
   onCopyChainToManualFilters: () => void;
   onOpenWeeklyTab: () => void;
   onNotify: (msg: string, isError?: boolean) => void;
@@ -239,30 +231,52 @@ export const PriorityFormulaPanel: React.FC<Props> = ({
     setAddTol('0');
   };
 
+  const normalizePanelSteps = (rawSteps: ChainStep[]): ChainStep[] =>
+    rawSteps.map((s) => {
+      const tol = Math.max(0, Number(s.tolerance || 0));
+      return {
+        col_key: s.col_key,
+        mode: tol > 0 ? 'range' : 'exact',
+        tolerance: tol > 0 ? tol : 0,
+        enabled: s.enabled !== false,
+        ...(s.label ? { label: s.label } : {}),
+      };
+    });
+
   const handleSaveIntoDiscoverySlot = async (slotNum: 1 | 2) => {
     if (!activeChain || activeChain.is_ensemble) return;
     const slotId = isWeekly ? `weekly_discovery_${slotNum}` : `daily_discovery_${slotNum}`;
-    await onSaveChain({
+    const exactSteps = normalizePanelSteps(steps);
+    const saved = await onSaveChain({
+      timeframe,
       chain_id: slotId,
+      active_chain_id: slotId,
       method_badge: isWeekly ? `WEEKLY-DISC-${slotNum}` : `DAILY-DISC-${slotNum}`,
       order_mode: workingOrderMode,
       min_samples: minSamples,
+      min_rows: minSamples,
       max_cap: activeChain.max_cap ?? null,
-      steps,
+      steps: exactSteps,
     });
-    onNotify(`فرمول فعلی با موفقیت در اسلات «🧪 فرمول کشف ${slotNum}» ذخیره و فعال شد.`);
+    const verifiedMin = saved?.saved_chain?.min_rows ?? saved?.saved_chain?.min_samples ?? minSamples;
+    onNotify(
+      `فرمول فعلی با حداقل ${verifiedMin} ردیف به صورت اتمیک در اسلات «🧪 فرمول کشف ${slotNum}» روی دیسک ذخیره و فعال شد.`
+    );
   };
 
   const handleSaveAsNewFormula = async () => {
     if (!activeChain || activeChain.is_ensemble) return;
     const cleanName = saveNewName.trim();
+    const exactSteps = normalizePanelSteps(steps);
     await onSaveChain({
+      timeframe,
       name: cleanName || undefined,
       method_badge: isWeekly ? 'WEEKLY-USER' : 'USER-PRIO',
       order_mode: workingOrderMode,
       min_samples: minSamples,
+      min_rows: minSamples,
       max_cap: activeChain.max_cap ?? null,
-      steps,
+      steps: exactSteps,
     });
     setSaveNewName('');
     setShowSaveModal(false);
@@ -276,7 +290,7 @@ export const PriorityFormulaPanel: React.FC<Props> = ({
   const handleDeleteOrClearSlot = async () => {
     if (!activeChain || activeChain.locked_builtin || activeChain.is_ensemble) return;
     const wasDisc = Boolean(activeChain.is_discovery_slot);
-    await onSaveChain({ delete_chain_id: activeChain.id });
+    await onSaveChain({ timeframe, delete_chain_id: activeChain.id });
     onNotify(
       wasDisc
         ? 'اسلات کشف پاک‌سازی شد و آماده ذخیره فرمول جدید است.'
@@ -597,7 +611,13 @@ export const PriorityFormulaPanel: React.FC<Props> = ({
                 id="active-priority-chain-select"
                 data-testid="active-priority-chain-select"
                 value={activeChain.id}
-                onChange={(e) => onSaveChain({ chain_id: e.target.value })}
+                onChange={(e) =>
+                  onSaveChain({
+                    timeframe,
+                    chain_id: e.target.value,
+                    active_chain_id: e.target.value,
+                  })
+                }
                 className="h-7 rounded-md border border-slate-300 bg-white px-2 text-xs font-bold text-slate-900 focus:outline-none focus:ring-1 focus:ring-sky-600 max-w-lg"
               >
                 <optgroup label="🔒 فرمول‌های پایه قفل‌شده">
@@ -673,7 +693,6 @@ export const PriorityFormulaPanel: React.FC<Props> = ({
                       value={minSamples}
                       onChange={(e) => {
                         const n = Number(e.target.value);
-                        onChangeMinSamples(n);
                         onUpdateWorkingChain({ min_samples: n });
                       }}
                       className="font-mono font-extrabold text-sky-800 bg-transparent focus:outline-none"
@@ -941,12 +960,18 @@ export const PriorityFormulaPanel: React.FC<Props> = ({
 
                         <div className="flex items-center justify-between gap-1 pt-1.5 border-t border-slate-200/70">
                           <span dir="ltr" className="font-mono text-[10px] text-slate-500">
-                            min={m.min_samples} · {m.order_mode === 'largest_freq' ? 'freq' : 'prio'}
+                            min={m.min_rows ?? m.min_samples} · {m.order_mode === 'largest_freq' ? 'freq' : 'prio'}
                           </span>
                           <button
                             type="button"
                             data-testid={`jump-to-member-${m.chain_id}`}
-                            onClick={() => onSaveChain({ chain_id: m.chain_id })}
+                            onClick={() =>
+                              onSaveChain({
+                                timeframe,
+                                chain_id: m.chain_id,
+                                active_chain_id: m.chain_id,
+                              })
+                            }
                             className="px-2 py-0.5 rounded border border-sky-300 bg-white hover:bg-sky-50 text-sky-900 text-[10px] font-extrabold inline-flex items-center gap-0.5"
                             title={`سوییچ فوری فرمول اولویت فعال به «${m.short_label}»`}
                           >

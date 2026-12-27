@@ -9503,3 +9503,313 @@ def test_weekly_kxgoldw_100_live_autopilot_alongside_50_daily_and_silver_isolati
         assert bp_cautious["total_cost_usd"] <= 50.0
 
 
+def test_discovery_slots_min_rows_5_atomic_persist_reinit_and_single_source_of_truth(
+    tmp_path: Path,
+) -> None:
+    """
+    Verify saving chains with min_rows=5 into DAILY-DISC-1, DAILY-DISC-2 (and weekly discovery slots),
+    re-initializing StorageManager + FastAPI app from disk, and reading back via /api/priority-chains
+    preserves exact steps, tolerances, min_rows=5, order_mode, and active_chain_id without mutating locked_builtin.
+    """
+    from backend.storage import StorageManager
+
+    data_dir = tmp_path / "persist_disc_data"
+    app1 = create_app(data_dir=data_dir)
+
+    disc1_steps = [
+        {"col_key": "DAY", "mode": "exact", "tolerance": 0.0, "enabled": True},
+        {"col_key": "Dom_Elem_2", "mode": "exact", "tolerance": 0.0, "enabled": True},
+        {"col_key": "Fast5_Net", "mode": "range", "tolerance": 7.9208, "enabled": True},
+        {"col_key": "Air_Count", "mode": "range", "tolerance": 1.0, "enabled": True},
+    ]
+    disc2_steps = [
+        {"col_key": "DAY", "mode": "exact", "tolerance": 0.0, "enabled": True},
+        {"col_key": "BCD_Phase", "mode": "exact", "tolerance": 0.0, "enabled": True},
+        {"col_key": "Spread_C_vs_B", "mode": "range", "tolerance": 11.425, "enabled": True},
+        {"col_key": "Astro_Power_Pct", "mode": "range", "tolerance": 6.75, "enabled": True},
+    ]
+    weekly_disc1_steps = [
+        {"col_key": "Dom_Elem_1", "mode": "exact", "tolerance": 0.0, "enabled": True},
+        {"col_key": "Spread_C_vs_B", "mode": "range", "tolerance": 18.5, "enabled": True},
+        {"col_key": "Harmony_Ratio", "mode": "range", "tolerance": 0.045, "enabled": True},
+    ]
+
+    with TestClient(app1) as c1:
+        init_res = c1.get("/api/priority-chains", params={"timeframe": "daily"})
+        assert init_res.status_code == 200
+        assert "no-store" in init_res.headers.get("cache-control", "")
+        initial_builtins = [
+            ch for ch in init_res.json()["chains"] if ch.get("locked_builtin") and not ch.get("is_ensemble")
+        ]
+        assert len(initial_builtins) == 5
+
+        # 1. One-click optimizer PUT into DAILY-DISC-1 with min_rows=5
+        r_save1 = c1.put(
+            "/api/priority-chains/daily_discovery_1",
+            json={
+                "timeframe": "daily",
+                "chain_id": "daily_discovery_1",
+                "active_chain_id": "daily_discovery_1",
+                "method_badge": "DAILY-DISC-1",
+                "order_mode": "priority",
+                "min_rows": 5,
+                "steps": disc1_steps,
+            },
+        )
+        assert r_save1.status_code == 200
+        b1 = r_save1.json()
+        assert b1["ok"] is True
+        assert b1["persisted"] is True
+        assert b1["chains_file"] == str(data_dir / "priority_chains.json")
+        assert b1["chains_file_size_bytes"] > 0
+        assert b1["active_chain_id"] == "daily_discovery_1"
+        assert b1["saved_chain"]["min_rows"] == 5
+        assert b1["saved_chain"]["min_samples"] == 5
+
+        # 2. One-click optimizer POST into DAILY-DISC-2 with min_rows=5 and order_mode='largest_freq'
+        r_save2 = c1.post(
+            "/api/priority-chains",
+            json={
+                "timeframe": "daily",
+                "chain_id": "daily_discovery_2",
+                "active_chain_id": "daily_discovery_2",
+                "method_badge": "DAILY-DISC-2",
+                "order_mode": "largest_freq",
+                "min_rows": 5,
+                "steps": disc2_steps,
+            },
+        )
+        assert r_save2.status_code == 200
+        b2 = r_save2.json()
+        assert b2["ok"] is True
+        assert b2["persisted"] is True
+        assert b2["active_chain_id"] == "daily_discovery_2"
+        assert b2["saved_chain"]["min_rows"] == 5
+        assert b2["saved_chain"]["min_samples"] == 5
+        assert b2["saved_chain"]["order_mode"] == "largest_freq"
+
+        # 3. Also save WEEKLY-DISC-1 with min_rows=5 to ensure cross-timeframe isolation
+        r_save_w1 = c1.put(
+            "/api/priority-chains/weekly_discovery_1",
+            json={
+                "timeframe": "weekly",
+                "chain_id": "weekly_discovery_1",
+                "active_chain_id": "weekly_discovery_1",
+                "method_badge": "WEEKLY-DISC-1",
+                "order_mode": "priority",
+                "min_rows": 5,
+                "steps": weekly_disc1_steps,
+            },
+        )
+        assert r_save_w1.status_code == 200
+        assert r_save_w1.json()["persisted"] is True
+        assert r_save_w1.json()["active_weekly_chain_id"] == "weekly_discovery_1"
+        assert r_save_w1.json()["active_daily_chain_id"] == "daily_discovery_2"
+
+    # 4. Re-initialize StorageManager AND a brand-new FastAPI app from disk (cold restart + page close/reopen)
+    fresh_storage = StorageManager(data_dir=data_dir)
+    reloaded_daily = fresh_storage.load_chains_state(timeframe="daily")
+    assert reloaded_daily["active_chain_id"] == "daily_discovery_2"
+    assert reloaded_daily["active_weekly_chain_id"] == "weekly_discovery_1"
+
+    app2 = create_app(data_dir=data_dir)
+    with TestClient(app2) as c2:
+        get_d = c2.get("/api/priority-chains", params={"timeframe": "daily"})
+        assert get_d.status_code == 200
+        assert "no-store" in get_d.headers.get("cache-control", "")
+        d_payload = get_d.json()
+        assert d_payload["active_chain_id"] == "daily_discovery_2"
+        assert d_payload["active_daily_chain_id"] == "daily_discovery_2"
+        assert d_payload["active_weekly_chain_id"] == "weekly_discovery_1"
+
+        d_by_id = {ch["id"]: ch for ch in d_payload["chains"]}
+        slot1 = d_by_id["daily_discovery_1"]
+        slot2 = d_by_id["daily_discovery_2"]
+
+        assert slot1["is_empty"] is False
+        assert slot1["method_badge"] == "DAILY-DISC-1"
+        assert slot1["min_rows"] == 5
+        assert slot1["min_samples"] == 5
+        assert slot1["order_mode"] == "priority"
+        assert slot1["steps"] == disc1_steps
+
+        assert slot2["is_empty"] is False
+        assert slot2["method_badge"] == "DAILY-DISC-2"
+        assert slot2["min_rows"] == 5
+        assert slot2["min_samples"] == 5
+        assert slot2["order_mode"] == "largest_freq"
+        assert slot2["steps"] == disc2_steps
+
+        # Verify locked_builtin base formulas are 100% untouched
+        after_builtins = [
+            ch for ch in d_payload["chains"] if ch.get("locked_builtin") and not ch.get("is_ensemble")
+        ]
+        assert after_builtins == initial_builtins
+
+        # Verify weekly discovery slot also survived restart intact
+        get_w = c2.get("/api/priority-chains", params={"timeframe": "weekly"}).json()
+        assert get_w["active_chain_id"] == "weekly_discovery_1"
+        w_slot1 = next(ch for ch in get_w["chains"] if ch["id"] == "weekly_discovery_1")
+        assert w_slot1["is_empty"] is False
+        assert w_slot1["min_rows"] == 5
+        assert w_slot1["min_samples"] == 5
+        assert w_slot1["steps"] == weekly_disc1_steps
+
+        # Also activate virtual ensemble ens_ref3_aligned, restart service again, and verify active_chain_id persists
+        act_ens = c2.post(
+            "/api/priority-chains",
+            json={"timeframe": "daily", "chain_id": "ens_ref3_aligned", "active_chain_id": "ens_ref3_aligned"},
+        )
+        assert act_ens.status_code == 200
+        assert act_ens.json()["active_chain_id"] == "ens_ref3_aligned"
+
+    app3 = create_app(data_dir=data_dir)
+    with TestClient(app3) as c3:
+        d3 = c3.get("/api/priority-chains", params={"timeframe": "daily"}).json()
+        assert d3["active_chain_id"] == "ens_ref3_aligned"
+        d3_by_id = {ch["id"]: ch for ch in d3["chains"]}
+        assert d3_by_id["daily_discovery_1"]["min_rows"] == 5
+        assert d3_by_id["daily_discovery_1"]["steps"] == disc1_steps
+        assert d3_by_id["daily_discovery_2"]["min_rows"] == 5
+        assert d3_by_id["daily_discovery_2"]["steps"] == disc2_steps
+
+
+def test_per_slot_min_rows_5_preserved_in_consensus_ensembles_and_autopilot(
+    tmp_path: Path,
+) -> None:
+    """
+    Ensure DAILY-DISC-1 and DAILY-DISC-2 run strictly with their own persisted min_rows=5
+    (never overwritten with 7) in direct page evaluation, formula consensus, ENS-REF3-UNION / ALIGNED,
+    optimizer candidates, and background AutoPilot.
+    """
+    data_dir = tmp_path / "min_rows_engine_data"
+    app = create_app(data_dir=data_dir)
+
+    disc1_steps = [
+        {"col_key": "DAY", "mode": "exact", "tolerance": 0.0, "enabled": True},
+        {"col_key": "Dom_Elem_2", "mode": "exact", "tolerance": 0.0, "enabled": True},
+        {"col_key": "Fast5_Net", "mode": "range", "tolerance": 7.9208, "enabled": True},
+    ]
+    disc2_steps = [
+        {"col_key": "DAY", "mode": "exact", "tolerance": 0.0, "enabled": True},
+        {"col_key": "BCD_Phase", "mode": "exact", "tolerance": 0.0, "enabled": True},
+        {"col_key": "Harmony_Ratio", "mode": "range", "tolerance": 0.05, "enabled": True},
+    ]
+
+    with TestClient(app) as c:
+        # Optimizer candidates must stamp exact min_rows=5 on every candidate
+        opt_res = c.post(
+            "/api/optimizer/optimize",
+            json={"profile_id": "gold", "timeframe": "daily", "min_samples": 5, "max_steps": 4},
+        )
+        assert opt_res.status_code == 200
+        opt_body = opt_res.json()
+        assert opt_body["min_rows"] == 5
+        assert opt_body["min_samples"] == 5
+        assert len(opt_body["chains"]) > 0
+        assert all(cand["min_rows"] == 5 and cand["min_samples"] == 5 for cand in opt_body["chains"])
+
+        # Save DAILY-DISC-1 and DAILY-DISC-2 with min_rows=5
+        assert (
+            c.put(
+                "/api/priority-chains/daily_discovery_1",
+                json={
+                    "timeframe": "daily",
+                    "chain_id": "daily_discovery_1",
+                    "active_chain_id": "daily_discovery_1",
+                    "min_rows": 5,
+                    "order_mode": "priority",
+                    "steps": disc1_steps,
+                },
+            ).status_code
+            == 200
+        )
+        assert (
+            c.put(
+                "/api/priority-chains/daily_discovery_2",
+                json={
+                    "timeframe": "daily",
+                    "chain_id": "daily_discovery_2",
+                    "active_chain_id": "daily_discovery_2",
+                    "min_rows": 5,
+                    "order_mode": "priority",
+                    "steps": disc2_steps,
+                },
+            ).status_code
+            == 200
+        )
+
+        # 1. Direct page evaluation without client min_samples override uses stored min_rows=5 (never 7)
+        for slot_id in ("daily_discovery_1", "daily_discovery_2"):
+            ar = c.post(
+                "/api/auto/run",
+                json={"profile_id": "gold", "timeframe": "daily", "chain_id": slot_id, "target_date": "2026-12-16"},
+            ).json()
+            assert ar["ok"] is True
+            assert ar["min_rows"] == 5
+            assert ar["min_samples"] == 5
+            assert ar["min_rows"] != 7
+
+        # 2. Formula Consensus uses each discovery slot's stored min_rows=5
+        cons = c.get(
+            "/api/priority-chains/consensus",
+            params={"timeframe": "daily", "target_date": "2026-12-16"},
+        ).json()
+        assert cons["ok"] is True
+        cons_by_id = {f["chain_id"]: f for f in cons["formulas"]}
+        assert cons_by_id["daily_discovery_1"]["min_rows"] == 5
+        assert cons_by_id["daily_discovery_1"]["min_samples"] == 5
+        assert cons_by_id["daily_discovery_2"]["min_rows"] == 5
+        assert cons_by_id["daily_discovery_2"]["min_samples"] == 5
+
+        # 3. Ensembles ENS-REF3-UNION & ENS-REF3-ALIGNED run each slot with its dedicated min_rows=5
+        for ens_id in ("ens_ref3_union", "ens_ref3_aligned"):
+            ens_run = c.post(
+                "/api/auto/run",
+                json={"profile_id": "gold", "timeframe": "daily", "chain_id": ens_id, "target_date": "2026-12-16"},
+            ).json()
+            assert ens_run["ok"] is True
+            assert ens_run["is_ensemble"] is True
+            m_by_id = {m["chain_id"]: m for m in ens_run["ensemble"]["members"]}
+            assert m_by_id["daily_discovery_1"]["min_rows"] == 5
+            assert m_by_id["daily_discovery_1"]["min_samples"] == 5
+            assert m_by_id["daily_discovery_2"]["min_rows"] == 5
+            assert m_by_id["daily_discovery_2"]["min_samples"] == 5
+
+        # 4. Background AutoPilot resolves and evaluates ENS-REF3-ALIGNED & DAILY-DISC-1 with min_rows=5
+        ap = app.state.autopilot
+        prof = ap.storage.get_profile("gold")
+        pq_path = ap.storage.parquet_path("gold")
+        target_ch, ens_id, ch_state, _ = ap._resolve_chain_for_autopilot(
+            profile_id=prof["id"],
+            pq_path=pq_path,
+            timeframe="daily",
+            configured_chain_id="ens_ref3_aligned",
+            target_date="2026-12-16",
+        )
+        assert ens_id == "ens_ref3_aligned"
+        ap_res = ap.smart_engine.run_auto_for_target(
+            profile_id=prof["id"],
+            parquet_path=pq_path,
+            conn=None,
+            tbl="",
+            target_date="2026-12-16",
+            chain_steps=target_ch["steps"],
+            min_samples=ap.storage._resolve_min_rows_value(target_ch, timeframe="daily"),
+            max_cap=target_ch.get("max_cap"),
+            include_today=False,
+            order_mode=str(target_ch.get("order_mode") or "priority"),
+            timeframe="daily",
+            reference_chains=ch_state["chains"],
+            ensemble_id=ens_id,
+            consensus_sizing_enabled=True,
+        )
+        votes = ap._extract_member_votes_snapshot(ap_res)
+        votes_by_id = {v["chain_id"]: v for v in votes}
+        assert votes_by_id["daily_discovery_1"]["min_rows"] == 5
+        assert votes_by_id["daily_discovery_1"]["min_samples"] == 5
+        assert votes_by_id["daily_discovery_2"]["min_rows"] == 5
+        assert votes_by_id["daily_discovery_2"]["min_samples"] == 5
+
+
+

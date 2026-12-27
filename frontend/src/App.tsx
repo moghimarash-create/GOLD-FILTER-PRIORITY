@@ -25,6 +25,8 @@ import {
   ManualFilterInput,
   PriceSyncStatus,
   PriorityChain,
+  PriorityChainSavePayload,
+  PriorityChainSaveResponse,
   TimeframeMode,
   WeeklyScheduleResponse,
 } from './types';
@@ -33,7 +35,21 @@ interface WorkingChainDraft {
   chainId: string;
   steps: ChainStep[];
   order_mode: 'priority' | 'largest_freq';
+  min_samples: number;
 }
+
+const LEGACY_CHAIN_STORAGE_KEYS = [
+  'priority_chains',
+  'active_chain_id',
+  'active_daily_chain_id',
+  'active_weekly_chain_id',
+  'daily_discovery_1',
+  'daily_discovery_2',
+  'weekly_discovery_1',
+  'weekly_discovery_2',
+  'gold_fp_priority_chains',
+  'gold_fp_active_chain',
+];
 
 export const App: React.FC = () => {
   const [timeframe, setTimeframe] = useState<TimeframeMode>('daily');
@@ -63,7 +79,8 @@ export const App: React.FC = () => {
   const [page, setPage] = useState<number>(1);
   const [manualData, setManualData] = useState<ManualDayResponse | null>(null);
 
-  // Priority Chains, Empirical Column Defaults & Live Working Draft states
+  // Priority Chains, Empirical Column Defaults & Live Working Draft states (Server = Single Source of Truth)
+  const [chainsLoaded, setChainsLoaded] = useState<boolean>(false);
   const [chainsByTf, setChainsByTf] = useState<Record<TimeframeMode, PriorityChain[]>>({
     daily: [],
     weekly: [],
@@ -75,13 +92,12 @@ export const App: React.FC = () => {
     weekly: {},
   });
   const [activeChainIdByTf, setActiveChainIdByTf] = useState<Record<TimeframeMode, string>>({
-    daily: 'gold-weekly-90plus',
-    weekly: 'gold-weekly-raw-default',
+    daily: '',
+    weekly: '',
   });
   const [chains, setChains] = useState<PriorityChain[]>([]);
-  const [activeChainId, setActiveChainId] = useState<string>('gold-weekly-90plus');
+  const [activeChainId, setActiveChainId] = useState<string>('');
   const [workingDraft, setWorkingDraft] = useState<WorkingChainDraft | null>(null);
-  const [minSamples, setMinSamples] = useState<number>(5);
   const [autoData, setAutoData] = useState<AutoRunResponse | null>(null);
 
   const [weeklyWindow, setWeeklyWindow] = useState<string>('1m');
@@ -150,22 +166,26 @@ export const App: React.FC = () => {
         return;
       }
       try {
-        let tfChains = chainsByTf[nextTf];
-        let tfActiveId = activeChainIdByTf[nextTf];
-        if (!tfChains || tfChains.length === 0) {
-          const chainRes = await api.getPriorityChains(nextTf);
-          tfChains = chainRes.chains;
-          tfActiveId = chainRes.active_chain_id;
-          setChainsByTf((prev) => ({ ...prev, [nextTf]: tfChains }));
-          setActiveChainIdByTf((prev) => ({ ...prev, [nextTf]: tfActiveId }));
-          if (chainRes.column_defaults) {
-            setColDefaultsByTf((prev) => ({
-              ...prev,
-              [nextTf]: chainRes.column_defaults || {},
-            }));
-          }
+        // Always read authoritative state directly from server (/api/priority-chains)
+        const chainRes = await api.getPriorityChains(nextTf);
+        const tfChains = chainRes.chains;
+        const tfActiveId = chainRes.active_chain_id;
+
+        setChainsByTf((prev) => ({
+          daily: chainRes.daily_chains || (nextTf === 'daily' ? tfChains : prev.daily),
+          weekly: chainRes.weekly_chains || (nextTf === 'weekly' ? tfChains : prev.weekly),
+        }));
+        setActiveChainIdByTf((prev) => ({
+          daily: chainRes.active_daily_chain_id || (nextTf === 'daily' ? tfActiveId : prev.daily),
+          weekly: chainRes.active_weekly_chain_id || (nextTf === 'weekly' ? tfActiveId : prev.weekly),
+        }));
+        if (chainRes.column_defaults) {
+          setColDefaultsByTf((prev) => ({
+            ...prev,
+            [nextTf]: chainRes.column_defaults || {},
+          }));
         }
-        const tfActiveChain = tfChains.find((c) => c.id === tfActiveId) || tfChains[0] || null;
+
         const nextTarget =
           explicitTargetDate ||
           (nextTf === 'weekly'
@@ -179,7 +199,6 @@ export const App: React.FC = () => {
         setTimeframe(nextTf);
         setChains(tfChains);
         setActiveChainId(tfActiveId);
-        setMinSamples(tfActiveChain?.min_samples ?? (nextTf === 'weekly' ? 4 : 5));
         setCustomBasePrice(null);
         setManualFilters([]);
         setIncludeToday(false);
@@ -196,11 +215,22 @@ export const App: React.FC = () => {
         notify(err instanceof Error ? err.message : 'خطا در تغییر افق زمانی', true);
       }
     },
-    [timeframe, audit, chainsByTf, activeChainIdByTf, handleSelectTargetDate, notify]
+    [timeframe, audit, handleSelectTargetDate, notify]
   );
 
   const loadInitial = useCallback(async () => {
     try {
+      // Ensure zero stale localStorage keys can ever shadow server /api/priority-chains state
+      if (typeof window !== 'undefined' && window.localStorage) {
+        for (const k of LEGACY_CHAIN_STORAGE_KEYS) {
+          try {
+            window.localStorage.removeItem(k);
+          } catch {
+            // Ignore storage access errors
+          }
+        }
+      }
+
       const [schemaRes, profRes, dailyChainRes, weeklyChainRes, authRes, apRes] = await Promise.all([
         api.getSchema(),
         api.getProfiles(),
@@ -248,7 +278,7 @@ export const App: React.FC = () => {
       setChains(dailyChainRes.chains);
       setActiveChainId(dailyChainRes.active_chain_id);
       setWorkingDraft(null);
-      setMinSamples(dailyChainRes.active_chain?.min_samples ?? 5);
+      setChainsLoaded(true);
     } catch (err: unknown) {
       notify(err instanceof Error ? err.message : 'خطا در راه‌اندازی اولیه', true);
     }
@@ -265,8 +295,11 @@ export const App: React.FC = () => {
   }, [activeTab, refreshAutoPilotBadge]);
 
   const activeChain = chains.find((c) => c.id === activeChainId) || chains[0] || null;
+  const hasUnsavedDraft = Boolean(
+    workingDraft && activeChain && workingDraft.chainId === activeChain.id
+  );
 
-  // Fallback starter steps when user selects an empty discovery slot before saving into it
+  // Fallback starter steps when user views an empty discovery slot before saving into it
   const starterBuiltinSteps = useMemo(() => {
     const base = chains.find((c) => c.locked_builtin && !c.is_ensemble) || chains[0];
     return base?.steps || [];
@@ -290,19 +323,32 @@ export const App: React.FC = () => {
     return activeChain?.order_mode || 'priority';
   }, [activeChain, workingDraft]);
 
+  const effectiveMinSamples = useMemo<number>(() => {
+    if (workingDraft && activeChain && workingDraft.chainId === activeChain.id) {
+      return workingDraft.min_samples;
+    }
+    const stored = activeChain?.min_rows ?? activeChain?.min_samples;
+    return typeof stored === 'number' && stored >= 1
+      ? stored
+      : timeframe === 'weekly'
+      ? 4
+      : 5;
+  }, [activeChain, workingDraft, timeframe]);
+
   const effectiveActiveChain = useMemo<PriorityChain | null>(() => {
     if (!activeChain) return null;
     return {
       ...activeChain,
       steps: effectiveSteps,
       order_mode: effectiveOrderMode,
-      min_samples: minSamples,
+      min_samples: effectiveMinSamples,
+      min_rows: effectiveMinSamples,
     };
-  }, [activeChain, effectiveSteps, effectiveOrderMode, minSamples]);
+  }, [activeChain, effectiveSteps, effectiveOrderMode, effectiveMinSamples]);
 
   // Always keep Live Auto-Narrowing fresh for the Sticky Target Bar AND Auto Tab (~1ms query)
   const refreshAuto = useCallback(async () => {
-    if (!activeProfileId || !activeChain) return;
+    if (!chainsLoaded || !activeProfileId || !activeChain) return;
     try {
       const res = await api.runAutoNarrowing({
         profile_id: activeProfileId,
@@ -310,21 +356,27 @@ export const App: React.FC = () => {
         timeframe,
         target_date: targetDate,
         include_today: false,
-        min_samples: minSamples,
+        min_samples: hasUnsavedDraft ? effectiveMinSamples : undefined,
+        min_rows: hasUnsavedDraft ? effectiveMinSamples : undefined,
         max_cap: activeChain.max_cap ?? null,
-        order_mode: effectiveOrderMode,
+        order_mode: hasUnsavedDraft ? effectiveOrderMode : undefined,
         method_badge: activeChain.method_badge,
-        steps: activeChain.is_ensemble ? undefined : effectiveSteps,
+        steps:
+          activeChain.is_ensemble || !hasUnsavedDraft
+            ? undefined
+            : effectiveSteps,
       });
       setAutoData(res);
     } catch (err: unknown) {
       notify(err instanceof Error ? err.message : 'خطا در اجرای خودکار هدف', true);
     }
   }, [
+    chainsLoaded,
     activeProfileId,
     timeframe,
     targetDate,
-    minSamples,
+    hasUnsavedDraft,
+    effectiveMinSamples,
     activeChain,
     effectiveOrderMode,
     effectiveSteps,
@@ -337,18 +389,22 @@ export const App: React.FC = () => {
 
   // Always keep Live Win/Loss Scorecard & Weekly Schedule synced (~5-8ms query)
   const refreshWeekly = useCallback(async () => {
-    if (!activeProfileId || !activeChain) return;
+    if (!chainsLoaded || !activeProfileId || !activeChain) return;
     try {
       const res = await api.getWeeklySchedule({
         profile_id: activeProfileId,
         chain_id: activeChain.id,
         timeframe,
         window: weeklyWindow,
-        min_samples: minSamples,
+        min_samples: hasUnsavedDraft ? effectiveMinSamples : undefined,
+        min_rows: hasUnsavedDraft ? effectiveMinSamples : undefined,
         max_cap: activeChain.max_cap ?? null,
-        order_mode: effectiveOrderMode,
+        order_mode: hasUnsavedDraft ? effectiveOrderMode : undefined,
         include_pending_52: includePending52,
-        steps: activeChain.is_ensemble ? undefined : effectiveSteps,
+        steps:
+          activeChain.is_ensemble || !hasUnsavedDraft
+            ? undefined
+            : effectiveSteps,
         scaling_mode: kalshiScalingMode,
       });
       setWeeklyData(res);
@@ -356,10 +412,12 @@ export const App: React.FC = () => {
       notify(err instanceof Error ? err.message : 'خطا در محاسبه کارنامه', true);
     }
   }, [
+    chainsLoaded,
     activeProfileId,
     timeframe,
     weeklyWindow,
-    minSamples,
+    hasUnsavedDraft,
+    effectiveMinSamples,
     activeChain,
     effectiveOrderMode,
     effectiveSteps,
@@ -528,31 +586,56 @@ export const App: React.FC = () => {
   };
 
   const handleSaveChain = useCallback(
-    async (payload: {
-      chain_id?: string;
-      name?: string;
-      method_badge?: string;
-      order_mode?: 'priority' | 'largest_freq';
-      min_samples?: number;
-      max_cap?: number | null;
-      steps?: ChainStep[];
-      reset_defaults?: boolean;
-      delete_chain_id?: string;
-    }) => {
+    async (payload: PriorityChainSavePayload): Promise<PriorityChainSaveResponse> => {
       try {
-        const res = await api.savePriorityChain({ ...payload, timeframe });
+        const inferredTf: TimeframeMode =
+          payload.timeframe ||
+          (payload.chain_id?.startsWith('weekly_')
+            ? 'weekly'
+            : payload.chain_id?.startsWith('daily_')
+            ? 'daily'
+            : timeframe);
+        const res = await api.savePriorityChain({ ...payload, timeframe: inferredTf });
+        if (res.persisted === false) {
+          throw new Error('ذخیره اتمیک فرمول روی دیسک سرور تأیید نشد.');
+        }
         setWorkingDraft(null);
-        setChainsByTf((prev) => ({ ...prev, [timeframe]: res.chains }));
-        setActiveChainIdByTf((prev) => ({ ...prev, [timeframe]: res.active_chain_id }));
-        if (res.column_defaults) {
+
+        const nextDailyChains =
+          res.daily_chains || (res.timeframe === 'daily' ? res.chains : undefined);
+        const nextWeeklyChains =
+          res.weekly_chains || (res.timeframe === 'weekly' ? res.chains : undefined);
+        const nextDailyActive =
+          res.active_daily_chain_id ||
+          (res.timeframe === 'daily' ? res.active_chain_id : undefined);
+        const nextWeeklyActive =
+          res.active_weekly_chain_id ||
+          (res.timeframe === 'weekly' ? res.active_chain_id : undefined);
+
+        setChainsByTf((prev) => ({
+          daily: nextDailyChains || prev.daily,
+          weekly: nextWeeklyChains || prev.weekly,
+        }));
+        setActiveChainIdByTf((prev) => ({
+          daily: nextDailyActive || prev.daily,
+          weekly: nextWeeklyActive || prev.weekly,
+        }));
+
+        if (res.column_defaults && (res.timeframe || inferredTf) === timeframe) {
           setColDefaultsByTf((prev) => ({
             ...prev,
             [timeframe]: res.column_defaults || prev[timeframe],
           }));
         }
-        setChains(res.chains);
-        setActiveChainId(res.active_chain_id);
-        setMinSamples(res.active_chain?.min_samples ?? (timeframe === 'weekly' ? 4 : 5));
+
+        if (timeframe === 'weekly') {
+          if (nextWeeklyChains) setChains(nextWeeklyChains);
+          if (nextWeeklyActive) setActiveChainId(nextWeeklyActive);
+        } else {
+          if (nextDailyChains) setChains(nextDailyChains);
+          if (nextDailyActive) setActiveChainId(nextDailyActive);
+        }
+        return res;
       } catch (err: unknown) {
         notify(err instanceof Error ? err.message : 'خطا در ذخیره فرمول اولویت', true);
         throw err;
@@ -570,35 +653,34 @@ export const App: React.FC = () => {
       if (!activeChain || activeChain.is_ensemble) return;
       const nextSteps = patch.steps ?? effectiveSteps;
       const nextOrderMode = patch.order_mode ?? effectiveOrderMode;
-      const nextMinSamples = patch.min_samples ?? minSamples;
+      const nextMinSamples = patch.min_samples ?? effectiveMinSamples;
 
-      if (patch.min_samples !== undefined) {
-        setMinSamples(patch.min_samples);
-      }
-
-      // Locked built-in formulas (and empty discovery placeholders prior to explicit slot save)
-      // update live in memory without mutating protected built-ins on disk
-      if (activeChain.locked_builtin || activeChain.is_empty) {
+      // Only locked built-in base formulas remain an in-memory draft (never mutating locked_builtin on disk)
+      if (activeChain.locked_builtin) {
         setWorkingDraft({
           chainId: activeChain.id,
           steps: nextSteps,
           order_mode: nextOrderMode,
+          min_samples: nextMinSamples,
         });
         return;
       }
 
-      // Populated discovery slots & custom formulas persist directly to /app/data/priority_chains.json
+      // Discovery slots 1 & 2 (even when initially empty!) and custom formulas persist atomically to /app/data/priority_chains.json
       await handleSaveChain({
+        timeframe,
         chain_id: activeChain.id,
-        name: activeChain.name,
+        active_chain_id: activeChain.id,
+        name: activeChain.is_discovery_slot ? undefined : activeChain.name,
         method_badge: activeChain.method_badge,
         order_mode: nextOrderMode,
         min_samples: nextMinSamples,
+        min_rows: nextMinSamples,
         max_cap: activeChain.max_cap ?? null,
         steps: nextSteps,
       });
     },
-    [activeChain, effectiveSteps, effectiveOrderMode, minSamples, handleSaveChain]
+    [activeChain, timeframe, effectiveSteps, effectiveOrderMode, effectiveMinSamples, handleSaveChain]
   );
 
   const handleDownloadXlsx = async () => {
@@ -709,14 +791,15 @@ export const App: React.FC = () => {
             isLockedDraftModified={isLockedDraftModified}
             onRevertLockedDraft={() => {
               setWorkingDraft(null);
-              setMinSamples(activeChain?.min_samples ?? (timeframe === 'weekly' ? 4 : 5));
             }}
             formulaConsensus={autoData?.formula_consensus}
             scorecardWindow={weeklyWindow}
             onChangeScorecardWindow={setWeeklyWindow}
             scorecardData={weeklyData}
-            minSamples={minSamples}
-            onChangeMinSamples={setMinSamples}
+            minSamples={effectiveMinSamples}
+            onChangeMinSamples={(n) => {
+              handleUpdateWorkingChain({ min_samples: n }).catch(() => {});
+            }}
             onUpdateWorkingChain={handleUpdateWorkingChain}
             onSaveChain={handleSaveChain}
             onCopyChainToManualFilters={handleCopyChainToManualFilters}
@@ -733,7 +816,7 @@ export const App: React.FC = () => {
             liveAuto={autoData}
             activeChainId={activeChain?.id}
             onSelectChainId={(cid) => {
-              handleSaveChain({ chain_id: cid }).catch(() => {});
+              handleSaveChain({ chain_id: cid, active_chain_id: cid }).catch(() => {});
             }}
             customBasePrice={customBasePrice}
             onChangeCustomBasePrice={setCustomBasePrice}
@@ -782,7 +865,7 @@ export const App: React.FC = () => {
               timeframe={timeframe}
               activeChainId={activeChain?.id}
               onSelectChainId={(cid) => {
-                handleSaveChain({ chain_id: cid }).catch(() => {});
+                handleSaveChain({ chain_id: cid, active_chain_id: cid }).catch(() => {});
               }}
               onSwitchTimeframe={handleSwitchTimeframe}
               targetDate={targetDate}
@@ -814,7 +897,7 @@ export const App: React.FC = () => {
               onChangeWindowRange={setWeeklyWindow}
               includePending52={includePending52}
               onTogglePending52={() => setIncludePending52((v) => !v)}
-              minSamples={minSamples}
+              minSamples={effectiveMinSamples}
               activeChain={effectiveActiveChain}
               data={weeklyData}
               onJumpToManualWithDay={(d) => {

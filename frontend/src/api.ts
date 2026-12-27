@@ -30,9 +30,11 @@ import {
 
 async function requestJson<T>(url: string, init?: RequestInit): Promise<T> {
   const res = await fetch(url, {
+    cache: 'no-store',
     ...init,
     headers: {
       ...(init?.body instanceof FormData ? {} : { 'Content-Type': 'application/json' }),
+      'Cache-Control': 'no-cache',
       ...(init?.headers || {}),
     },
   });
@@ -182,8 +184,14 @@ export const api = {
     core_3x3_columns: string[];
     column_defaults?: Record<string, ColumnDefaultTolerance>;
     active_chain_id: string;
+    active_daily_chain_id?: string;
+    active_weekly_chain_id?: string;
     active_chain: PriorityChain;
     chains: PriorityChain[];
+    daily_chains?: PriorityChain[];
+    weekly_chains?: PriorityChain[];
+    all_chains?: PriorityChain[];
+    chains_file?: string;
   }> {
     const profParam = profile_id ? `&profile_id=${encodeURIComponent(profile_id)}` : '';
     return requestJson(`/api/priority-chains?timeframe=${encodeURIComponent(timeframe)}${profParam}`);
@@ -192,10 +200,12 @@ export const api = {
   savePriorityChain(payload: {
     timeframe?: TimeframeMode;
     chain_id?: string;
+    active_chain_id?: string;
     name?: string;
     method_badge?: string;
     order_mode?: 'priority' | 'largest_freq';
     min_samples?: number;
+    min_rows?: number;
     max_cap?: number | null;
     steps?: ChainStep[];
     reset_defaults?: boolean;
@@ -205,11 +215,34 @@ export const api = {
     timeframe?: TimeframeMode;
     column_defaults?: Record<string, ColumnDefaultTolerance>;
     active_chain_id: string;
+    active_daily_chain_id?: string;
+    active_weekly_chain_id?: string;
     active_chain: PriorityChain;
     chains: PriorityChain[];
+    daily_chains?: PriorityChain[];
+    weekly_chains?: PriorityChain[];
+    all_chains?: PriorityChain[];
+    persisted?: boolean;
+    chains_file?: string;
+    chains_file_size_bytes?: number;
+    persisted_at?: string;
+    saved_chain_id?: string | null;
+    saved_chain?: PriorityChain | null;
   }> {
-    return requestJson('/api/priority-chains', {
-      method: 'POST',
+    const isDirectSlotPut = Boolean(
+      payload.chain_id &&
+        payload.steps &&
+        !payload.reset_defaults &&
+        !payload.delete_chain_id &&
+        (payload.chain_id.startsWith('daily_discovery_') ||
+          payload.chain_id.startsWith('weekly_discovery_') ||
+          payload.chain_id.startsWith('custom'))
+    );
+    const url = isDirectSlotPut
+      ? `/api/priority-chains/${encodeURIComponent(payload.chain_id!)}`
+      : '/api/priority-chains';
+    return requestJson(url, {
+      method: isDirectSlotPut ? 'PUT' : 'POST',
       body: JSON.stringify(payload),
     });
   },
@@ -284,6 +317,7 @@ export const api = {
     target_date?: string;
     include_today: boolean;
     min_samples?: number;
+    min_rows?: number;
     max_cap?: number | null;
     order_mode?: string;
     method_badge?: string;
@@ -304,6 +338,7 @@ export const api = {
     timeframe?: TimeframeMode;
     window: string;
     min_samples?: number;
+    min_rows?: number;
     max_cap?: number | null;
     order_mode?: string;
     include_pending_52: boolean;
@@ -320,11 +355,12 @@ export const api = {
     profile_id: string;
     timeframe?: TimeframeMode;
     min_samples: number;
+    min_rows?: number;
     max_steps: number;
     require_day_first: boolean;
     target_window: string;
   }): Promise<OptimizerResponse> {
-    const encoded = encodeURIComponent(JSON.stringify(payload));
+    const encoded = encodeURIComponent(JSON.stringify({ ...payload, min_rows: payload.min_rows ?? payload.min_samples }));
     return requestJson(`/api/optimizer/optimize?q=${encoded}`);
   },
 

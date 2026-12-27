@@ -391,9 +391,25 @@ ENSEMBLE_SPECS_BY_ID: Dict[str, Dict[str, Any]] = {
 ALL_ENSEMBLE_CHAIN_IDS: set[str] = set(ENSEMBLE_SPECS_BY_ID.keys())
 
 
+def _resolve_chain_min_rows(ch_obj: Dict[str, Any], tf: str) -> int:
+    """Resolve dedicated min_rows / min_samples stored on a chain/slot (never overwriting with 7)."""
+    fallback = 4 if str(tf or "daily").strip().lower() == "weekly" else 5
+    for key in ("min_rows", "min_samples"):
+        val = ch_obj.get(key)
+        if val is not None:
+            try:
+                parsed = int(val)
+                if parsed >= 1:
+                    return parsed
+            except (TypeError, ValueError):
+                continue
+    return fallback
+
+
 def build_virtual_ensemble_chains(timeframe: str = "daily") -> List[Dict[str, Any]]:
     """Build the 6 read-only locked virtual ensemble chains for the requested timeframe."""
     tf_k = "weekly" if str(timeframe or "daily").strip().lower() == "weekly" else "daily"
+    def_min = 4 if tf_k == "weekly" else 5
     out: List[Dict[str, Any]] = []
     for spec in ENSEMBLE_CHAIN_SPECS[tf_k]:
         out.append(
@@ -410,7 +426,8 @@ def build_virtual_ensemble_chains(timeframe: str = "daily") -> List[Dict[str, An
                 "name": spec["name"],
                 "method_badge": spec["method_badge"],
                 "order_mode": "priority",
-                "min_samples": 4 if tf_k == "weekly" else 5,
+                "min_samples": def_min,
+                "min_rows": def_min,
                 "max_cap": None,
                 "steps": [],
             }
@@ -437,6 +454,7 @@ ALL_DISCOVERY_SLOT_IDS: Dict[str, Tuple[str, int, str, str]] = {
 
 def build_empty_discovery_slot(slot_id: str) -> Dict[str, Any]:
     tf_key, slot_num, prefix_lbl, badge_code = ALL_DISCOVERY_SLOT_IDS[slot_id]
+    def_min = 4 if tf_key == "weekly" else 5
     return {
         "id": slot_id,
         "timeframe": tf_key,
@@ -448,7 +466,8 @@ def build_empty_discovery_slot(slot_id: str) -> Dict[str, Any]:
         "name": f"{prefix_lbl} (خالی — آماده ذخیره از بهینه‌ساز)",
         "method_badge": badge_code,
         "order_mode": "priority",
-        "min_samples": 4 if tf_key == "weekly" else 5,
+        "min_samples": def_min,
+        "min_rows": def_min,
         "max_cap": None,
         "steps": [],
     }
@@ -857,6 +876,12 @@ class SmartNarrowingEngine:
                 if ek[0] == profile_id:
                     self._ensemble_window_cache.pop(ek, None)
 
+    def invalidate_chain_caches(self) -> None:
+        """Clear cached member & ensemble evaluations after discovery/custom priority chain updates."""
+        with self._lock:
+            self._member_eval_cache.clear()
+            self._ensemble_window_cache.clear()
+
     def get_settled_closes_map(self, profile_id: str, parquet_path: Path) -> Dict[str, float]:
         """Return `{date_str: close_price}` for all valid settled daily & weekly rows in O(N) memory scan."""
         out: Dict[str, float] = {}
@@ -972,7 +997,7 @@ class SmartNarrowingEngine:
 
         for slot_type, short_lbl, ch_obj in ref_specs:
             resolved = self._resolve_chain_steps(ch_obj.get("steps") or [])
-            safe_min = max(1, int(ch_obj.get("min_samples") or (4 if tf == "weekly" else 5)))
+            safe_min = _resolve_chain_min_rows(ch_obj, tf)
             max_cap = ch_obj.get("max_cap")
             ord_mode = str(ch_obj.get("order_mode") or "priority")
 
@@ -1012,6 +1037,9 @@ class SmartNarrowingEngine:
                     "slot_type": slot_type,
                     "short_label": short_lbl,
                     "name": str(ch_obj.get("name") or short_lbl),
+                    "order_mode": ord_mode,
+                    "min_samples": safe_min,
+                    "min_rows": safe_min,
                     "predicted_dir": p_dir,
                     "confidence_pct": conf_pct,
                     "up_count": up_c,
@@ -1215,7 +1243,7 @@ class SmartNarrowingEngine:
         tf: str,
     ) -> Dict[str, Any]:
         resolved = self._resolve_chain_steps(ch_obj.get("steps") or [])
-        safe_min = max(1, int(ch_obj.get("min_samples") or (4 if tf == "weekly" else 5)))
+        safe_min = _resolve_chain_min_rows(ch_obj, tf)
         raw_cap = ch_obj.get("max_cap")
         max_cap = int(raw_cap) if (raw_cap is not None and int(raw_cap) > 0) else None
         ord_mode = str(ch_obj.get("order_mode") or "priority")
@@ -1235,6 +1263,7 @@ class SmartNarrowingEngine:
             "method_badge": str(ch_obj.get("method_badge") or cid.upper()),
             "order_mode": ord_mode,
             "min_samples": safe_min,
+            "min_rows": safe_min,
             "max_cap": max_cap,
             "resolved_chain": resolved,
             "member_sig": sig,
@@ -1474,6 +1503,7 @@ class SmartNarrowingEngine:
                     "method_badge": m_def["method_badge"],
                     "order_mode": m_def["order_mode"],
                     "min_samples": m_def["min_samples"],
+                    "min_rows": m_def["min_samples"],
                     "max_cap": m_def["max_cap"],
                     "predicted_dir": m_ev["predicted_dir"],
                     "confidence_pct": m_ev["confidence_pct"],
@@ -3229,6 +3259,7 @@ class SmartNarrowingEngine:
             "ensemble": ev.get("ensemble_meta") if is_ens else None,
             "matched_row_orders": [idx_ds.row_orders[p] for p in matched_positions] if is_ens else None,
             "min_samples": safe_min,
+            "min_rows": safe_min,
             "max_cap": max_cap,
             "order_mode": order_mode,
             "method_badge": method_badge,
@@ -4106,6 +4137,7 @@ class SmartNarrowingEngine:
             "order_mode": order_mode,
             "scaling_mode": "dollar" if str(scaling_mode).strip().lower() == "dollar" else "pct",
             "min_samples": safe_min,
+            "min_rows": safe_min,
             "coverage_pct": 100.0,
             "dropped_days": 0,
             "start_date": start_monday,
@@ -4648,6 +4680,9 @@ class SmartNarrowingEngine:
             cand_obj: Dict[str, Any] = {
                 "rank": 0,
                 "timeframe": tf,
+                "order_mode": "priority",
+                "min_samples": safe_min,
+                "min_rows": safe_min,
                 "steps_count": len(steps_out),
                 "lead_col_key": lead_spec.col_key,
                 "lead_col_name": lead_spec.name,
@@ -4772,6 +4807,7 @@ class SmartNarrowingEngine:
             "long_window_label": win_labels[1],
             "evaluated_candidates": len(candidates),
             "min_samples": safe_min,
+            "min_rows": safe_min,
             "max_steps": safe_depth,
             "require_day_first": bool(require_day_first and tf == "daily"),
             "chains": top_chains_out,

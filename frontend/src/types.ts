@@ -441,8 +441,10 @@ export interface PriorityChain {
   method_badge: string;
   order_mode?: 'priority' | 'largest_freq';
   min_samples: number;
+  min_rows?: number;
   max_cap?: number | null;
   steps: ChainStep[];
+  updated_at?: string;
 }
 
 export interface EnsembleMemberAnatomyItem {
@@ -454,6 +456,7 @@ export interface EnsembleMemberAnatomyItem {
   method_badge: string;
   order_mode: string;
   min_samples: number;
+  min_rows?: number;
   max_cap?: number | null;
   predicted_dir: 'UP' | 'DOWN';
   confidence_pct: number;
@@ -819,9 +822,47 @@ export interface WeeklyScheduleResponse {
   weeks: WeekBlock[];
 }
 
+export interface PriorityChainSavePayload {
+  timeframe?: TimeframeMode;
+  chain_id?: string;
+  active_chain_id?: string;
+  name?: string;
+  method_badge?: string;
+  order_mode?: 'priority' | 'largest_freq';
+  min_samples?: number;
+  min_rows?: number;
+  max_cap?: number | null;
+  steps?: ChainStep[];
+  reset_defaults?: boolean;
+  delete_chain_id?: string;
+}
+
+export interface PriorityChainSaveResponse {
+  ok: boolean;
+  timeframe?: TimeframeMode;
+  column_defaults?: Record<string, ColumnDefaultTolerance>;
+  active_chain_id: string;
+  active_daily_chain_id?: string;
+  active_weekly_chain_id?: string;
+  active_chain: PriorityChain;
+  chains: PriorityChain[];
+  daily_chains?: PriorityChain[];
+  weekly_chains?: PriorityChain[];
+  all_chains?: PriorityChain[];
+  persisted?: boolean;
+  chains_file?: string;
+  chains_file_size_bytes?: number;
+  persisted_at?: string;
+  saved_chain_id?: string | null;
+  saved_chain?: PriorityChain | null;
+}
+
 export interface OptimizedChainCandidate {
   rank: number;
   timeframe?: TimeframeMode;
+  order_mode?: 'priority' | 'largest_freq';
+  min_samples?: number;
+  min_rows?: number;
   steps_count: number;
   lead_col_key?: string;
   lead_col_name?: string;
@@ -901,6 +942,7 @@ export interface OptimizerResponse {
   query_ms: number;
   evaluated_candidates: number;
   min_samples: number;
+  min_rows?: number;
   max_steps: number;
   require_day_first: boolean;
   short_window_label?: string;

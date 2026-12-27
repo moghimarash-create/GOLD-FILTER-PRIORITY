@@ -418,6 +418,7 @@ class ChainSaveRequest(BaseModel):
     method_badge: Optional[str] = None
     order_mode: Optional[str] = None
     min_samples: Optional[int] = None
+    min_rows: Optional[int] = None
     max_cap: Optional[int] = None
     steps: Optional[List[ChainStepModel]] = None
     reset_defaults: bool = False
@@ -463,6 +464,7 @@ class AutoRunRequest(BaseModel):
     target_date: Optional[str] = None
     include_today: bool = False
     min_samples: Optional[int] = None
+    min_rows: Optional[int] = None
     max_cap: Optional[int] = None
     order_mode: Optional[str] = None
     method_badge: Optional[str] = None
@@ -481,6 +483,7 @@ class WeeklyScheduleRequest(BaseModel):
     chain_id: Optional[str] = None
     window: str = "1m"
     min_samples: Optional[int] = None
+    min_rows: Optional[int] = None
     max_cap: Optional[int] = None
     order_mode: Optional[str] = None
     include_pending_52: bool = True
@@ -494,6 +497,7 @@ class WeeklyScheduleRequest(BaseModel):
 class OptimizerRequest(BaseModel):
     profile_id: Optional[str] = None
     min_samples: int = 5
+    min_rows: Optional[int] = None
     max_steps: int = 6
     require_day_first: bool = False
     target_window: str = "composite"
@@ -1391,6 +1395,15 @@ def create_app(data_dir: Optional[Path] = None) -> FastAPI:
         return api_export_xlsx(parsed)
 
     # ---- Smart Narrowing Priority Chains, 94-Col Excel AutoFilter, Manual Day Tab, Auto Run, Weekly Schedule & Optimizer ----
+    _NO_STORE_HEADERS = {
+        "Cache-Control": "no-store, no-cache, must-revalidate, max-age=0",
+        "Pragma": "no-cache",
+        "Expires": "0",
+    }
+
+    def _no_store_json(content: Dict[str, Any]) -> SafeJSONResponse:
+        return SafeJSONResponse(content=content, headers=_NO_STORE_HEADERS)
+
     def _build_chains_response(timeframe: str, profile_id: Optional[str] = None) -> Dict[str, Any]:
         st = storage.load_chains_state(timeframe=timeframe)
         col_defaults: Dict[str, Dict[str, Any]] = {}
@@ -1436,21 +1449,26 @@ def create_app(data_dir: Optional[Path] = None) -> FastAPI:
     def api_get_priority_chains(
         timeframe: str = Query(default="daily"),
         profile_id: Optional[str] = Query(default=None),
-    ) -> Dict[str, Any]:
-        return _build_chains_response(timeframe=timeframe, profile_id=profile_id)
+    ) -> Response:
+        return _no_store_json(_build_chains_response(timeframe=timeframe, profile_id=profile_id))
 
     @app.post("/api/priority-chains")
     @app.post("/api/chains")
-    def api_save_priority_chain(payload: ChainSaveRequest) -> Dict[str, Any]:
-        steps_dumped = [s.model_dump() for s in payload.steps] if payload.steps is not None else None
-        eff_chain_id = payload.chain_id or payload.active_chain_id
+    def api_save_priority_chain(payload: ChainSaveRequest) -> Response:
+        steps_dumped = (
+            [s.model_dump(exclude_unset=True) for s in payload.steps]
+            if payload.steps is not None
+            else None
+        )
         try:
             state = storage.save_chain_or_activate(
-                chain_id=eff_chain_id,
+                chain_id=payload.chain_id,
+                active_chain_id=payload.active_chain_id,
                 name=payload.name,
                 method_badge=payload.method_badge,
                 order_mode=payload.order_mode,
                 min_samples=payload.min_samples,
+                min_rows=payload.min_rows,
                 max_cap=payload.max_cap,
                 steps=steps_dumped,
                 reset_defaults=payload.reset_defaults,
@@ -1462,6 +1480,8 @@ def create_app(data_dir: Optional[Path] = None) -> FastAPI:
         except KeyError as exc:
             raise HTTPException(status_code=404, detail=str(exc))
 
+        smart_engine.invalidate_chain_caches()
+
         col_defaults: Dict[str, Dict[str, Any]] = {}
         try:
             prof, pq_path = _resolve_active_parquet(None)
@@ -1472,16 +1492,31 @@ def create_app(data_dir: Optional[Path] = None) -> FastAPI:
             )
         except Exception:
             col_defaults = {}
-        return {"ok": True, "column_defaults": col_defaults, **state}
+        return _no_store_json({"ok": True, "column_defaults": col_defaults, **state})
 
     @app.put("/api/priority-chains")
     @app.put("/api/chains")
-    def api_put_priority_chain_root(payload: ChainSaveRequest) -> Dict[str, Any]:
+    def api_put_priority_chain_root(payload: ChainSaveRequest) -> Response:
         from .smart_narrowing import ALL_BUILTIN_CHAIN_IDS, ALL_ENSEMBLE_CHAIN_IDS
 
-        eff_chain_id = payload.chain_id or payload.active_chain_id
-        if eff_chain_id and (
-            eff_chain_id in ALL_BUILTIN_CHAIN_IDS or eff_chain_id in ALL_ENSEMBLE_CHAIN_IDS
+        target_slot_id = payload.chain_id or (
+            payload.active_chain_id
+            if any(
+                v is not None
+                for v in (
+                    payload.steps,
+                    payload.name,
+                    payload.method_badge,
+                    payload.min_rows,
+                    payload.min_samples,
+                    payload.order_mode,
+                    payload.max_cap,
+                )
+            )
+            else None
+        )
+        if target_slot_id and (
+            target_slot_id in ALL_BUILTIN_CHAIN_IDS or target_slot_id in ALL_ENSEMBLE_CHAIN_IDS
         ):
             raise HTTPException(
                 status_code=400,
@@ -1494,7 +1529,7 @@ def create_app(data_dir: Optional[Path] = None) -> FastAPI:
     def api_put_priority_chain_by_id(
         chain_id: str,
         payload: Optional[ChainSaveRequest] = None,
-    ) -> Dict[str, Any]:
+    ) -> Response:
         from .smart_narrowing import ALL_BUILTIN_CHAIN_IDS, ALL_ENSEMBLE_CHAIN_IDS
 
         if chain_id in ALL_BUILTIN_CHAIN_IDS or chain_id in ALL_ENSEMBLE_CHAIN_IDS:
@@ -1511,7 +1546,7 @@ def create_app(data_dir: Optional[Path] = None) -> FastAPI:
     def api_delete_priority_chain_by_id(
         chain_id: str,
         timeframe: str = Query(default="daily"),
-    ) -> Dict[str, Any]:
+    ) -> Response:
         return api_save_priority_chain(
             ChainSaveRequest(delete_chain_id=chain_id, timeframe=timeframe)
         )
@@ -1522,7 +1557,7 @@ def create_app(data_dir: Optional[Path] = None) -> FastAPI:
         timeframe: str = Query(default="daily"),
         target_date: Optional[str] = Query(default=None),
         profile_id: Optional[str] = Query(default=None),
-    ) -> Dict[str, Any]:
+    ) -> Response:
         prof, pq_path = _resolve_active_parquet(profile_id)
         chains_state = storage.load_chains_state(timeframe=timeframe)
         res = smart_engine.compute_formula_consensus(
@@ -1532,7 +1567,7 @@ def create_app(data_dir: Optional[Path] = None) -> FastAPI:
             target_date=target_date,
             timeframe=timeframe,
         )
-        return {"ok": True, "profile_id": prof["id"], **res}
+        return _no_store_json({"ok": True, "profile_id": prof["id"], **res})
 
     @app.get("/api/ensemble-leaderboard")
     def api_get_ensemble_leaderboard(
@@ -1540,7 +1575,7 @@ def create_app(data_dir: Optional[Path] = None) -> FastAPI:
         timeframe: str = Query(default="daily"),
         target_date: Optional[str] = Query(default=None),
         include_self: bool = Query(default=False),
-    ) -> Dict[str, Any]:
+    ) -> Response:
         prof, pq_path = _resolve_active_parquet(profile_id)
         chains_state = storage.load_chains_state(timeframe=timeframe)
         res = smart_engine.compute_ensemble_leaderboard(
@@ -1551,7 +1586,7 @@ def create_app(data_dir: Optional[Path] = None) -> FastAPI:
             target_date=target_date,
             include_self=include_self,
         )
-        return {"ok": True, "profile_id": prof["id"], **res}
+        return _no_store_json({"ok": True, "profile_id": prof["id"], **res})
 
     @app.post("/api/autofilter/facet")
     def api_autofilter_facet(payload: AutoFilterFacetRequest) -> Dict[str, Any]:
@@ -1651,7 +1686,12 @@ def create_app(data_dir: Optional[Path] = None) -> FastAPI:
             else target_chain["steps"]
         )
         steps = [s.model_dump() for s in payload.steps] if payload.steps is not None else default_steps
-        min_s = payload.min_samples if payload.min_samples is not None else target_chain.get("min_samples", 5)
+        min_s = StorageManager._resolve_min_rows_value(
+            target_chain,
+            min_rows=payload.min_rows,
+            min_samples=payload.min_samples,
+            timeframe=payload.timeframe,
+        )
         max_c = payload.max_cap if payload.max_cap is not None else target_chain.get("max_cap")
         ord_m = payload.order_mode or target_chain.get("order_mode", "priority")
         badge = payload.method_badge or target_chain.get("method_badge", "GOLD-WEEKLY-90+")
@@ -1709,7 +1749,12 @@ def create_app(data_dir: Optional[Path] = None) -> FastAPI:
             else target_chain["steps"]
         )
         steps = [s.model_dump() for s in payload.steps] if payload.steps is not None else default_steps
-        min_s = payload.min_samples if payload.min_samples is not None else target_chain.get("min_samples", 5)
+        min_s = StorageManager._resolve_min_rows_value(
+            target_chain,
+            min_rows=payload.min_rows,
+            min_samples=payload.min_samples,
+            timeframe=payload.timeframe,
+        )
         max_c = payload.max_cap if payload.max_cap is not None else target_chain.get("max_cap")
         ord_m = payload.order_mode or target_chain.get("order_mode", "priority")
 
@@ -1744,12 +1789,13 @@ def create_app(data_dir: Optional[Path] = None) -> FastAPI:
     @app.post("/api/optimizer/optimize")
     def api_optimizer_optimize(payload: OptimizerRequest) -> Dict[str, Any]:
         prof, pq_path = _resolve_active_parquet(payload.profile_id)
+        eff_opt_min = int(payload.min_rows) if payload.min_rows is not None else int(payload.min_samples)
         res = smart_engine.optimize_priority_columns(
             profile_id=prof["id"],
             parquet_path=pq_path,
             conn=None,
             tbl="",
-            min_samples=payload.min_samples,
+            min_samples=eff_opt_min,
             max_steps=payload.max_steps,
             require_day_first=payload.require_day_first,
             target_window=payload.target_window,
@@ -1926,10 +1972,11 @@ def create_app(data_dir: Optional[Path] = None) -> FastAPI:
                 else target_chain["steps"]
             )
             steps = extra.get("steps") if extra.get("steps") is not None else default_steps
-            min_s = (
-                int(extra["min_samples"])
-                if extra.get("min_samples") is not None
-                else int(target_chain.get("min_samples", 4 if eff_timeframe == "weekly" else 5))
+            min_s = StorageManager._resolve_min_rows_value(
+                target_chain,
+                min_rows=extra.get("min_rows"),
+                min_samples=extra.get("min_samples"),
+                timeframe=eff_timeframe,
             )
             max_c = (
                 extra.get("max_cap")

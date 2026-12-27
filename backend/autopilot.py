@@ -1126,11 +1126,14 @@ class AutoPilotScheduler:
         members: List[Dict[str, Any]] = []
         if auto_res.get("is_ensemble") and isinstance(auto_res.get("ensemble"), dict):
             for m in auto_res["ensemble"].get("members") or []:
+                m_min = StorageManager._resolve_min_rows_value(m, timeframe=str(auto_res.get("timeframe") or "daily"))
                 members.append(
                     {
                         "chain_id": m.get("chain_id"),
                         "short_label": m.get("short_label"),
                         "name": m.get("name"),
+                        "min_samples": m_min,
+                        "min_rows": m_min,
                         "predicted_dir": m.get("predicted_dir"),
                         "confidence_pct": _clean_num(m.get("confidence_pct"), 0.0, 2),
                         "up_count": int(m.get("up_count") or 0),
@@ -1144,11 +1147,14 @@ class AutoPilotScheduler:
             pred = auto_res.get("predicted_dir")
             for f in auto_res["formula_consensus"].get("formulas") or []:
                 is_al = f.get("predicted_dir") == pred
+                f_min = StorageManager._resolve_min_rows_value(f, timeframe=str(auto_res.get("timeframe") or "daily"))
                 members.append(
                     {
                         "chain_id": f.get("chain_id"),
                         "short_label": f.get("short_label"),
                         "name": f.get("name"),
+                        "min_samples": f_min,
+                        "min_rows": f_min,
                         "predicted_dir": f.get("predicted_dir"),
                         "confidence_pct": _clean_num(f.get("confidence_pct"), 0.0, 2),
                         "up_count": int(f.get("up_count") or 0),
@@ -2900,7 +2906,7 @@ class AutoPilotScheduler:
                             tbl="",
                             target_date=target_date,
                             chain_steps=pre_steps,
-                            min_samples=int(pre_ch.get("min_samples", 5)),
+                            min_samples=StorageManager._resolve_min_rows_value(pre_ch, timeframe="daily"),
                             max_cap=pre_ch.get("max_cap"),
                             include_today=False,
                             order_mode=str(pre_ch.get("order_mode") or "priority"),
@@ -3013,7 +3019,7 @@ class AutoPilotScheduler:
             if (target_chain.get("is_empty") and not target_chain.get("steps"))
             else target_chain["steps"]
         )
-        min_s = int(target_chain.get("min_samples", 4 if timeframe == "weekly" else 5))
+        min_s = StorageManager._resolve_min_rows_value(target_chain, timeframe=timeframe)
         max_c = target_chain.get("max_cap")
         ord_m = str(target_chain.get("order_mode") or "priority")
         cs_enabled = bool(cfg["consensus_sizing_enabled"])
@@ -4153,7 +4159,7 @@ class AutoPilotScheduler:
                     tbl="",
                     target_date=eff_date,
                     chain_steps=steps,
-                    min_samples=int(target_chain.get("min_samples", 4 if eff_tf == "weekly" else 5)),
+                    min_samples=StorageManager._resolve_min_rows_value(target_chain, timeframe=eff_tf),
                     max_cap=target_chain.get("max_cap"),
                     include_today=False,
                     order_mode=str(target_chain.get("order_mode") or "priority"),

@@ -6,12 +6,14 @@ import json
 import os
 import re
 import shutil
+import threading
 import uuid
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
 SEEDS_DIR = PROJECT_ROOT / "seeds"
+_STORAGE_IO_LOCK = threading.RLock()
 
 
 def resolve_data_dir() -> Path:
@@ -180,122 +182,94 @@ class StorageManager:
         self.ensure_initialized()
 
     def ensure_initialized(self) -> None:
-        self.datasets_dir.mkdir(parents=True, exist_ok=True)
+        with _STORAGE_IO_LOCK:
+            self.datasets_dir.mkdir(parents=True, exist_ok=True)
 
-        # Seed or schema-upgrade gold.parquet (and any custom profile Parquet) with raw-sum WEEKLY columns
-        gold_parquet = self.parquet_path("gold")
-        seed_parquet = SEEDS_DIR / "gold.parquet"
-        required_pq_cols = {"n05", "n15", "n28", "is_weekly", "week_start_date", "week_end_date", "trading_days_count"}
+            # Seed or schema-upgrade gold.parquet (and any custom profile Parquet) with raw-sum WEEKLY columns
+            gold_parquet = self.parquet_path("gold")
+            seed_parquet = SEEDS_DIR / "gold.parquet"
+            required_pq_cols = {"n05", "n15", "n28", "is_weekly", "week_start_date", "week_end_date", "trading_days_count"}
 
-        last_gold_source = "seed_parquet"
-        if self.profiles_file.exists():
-            try:
-                with open(self.profiles_file, "r", encoding="utf-8") as pf:
-                    p_state = json.load(pf)
-                for p_item in p_state.get("profiles") or []:
-                    if p_item.get("id") == "gold":
-                        last_gold_source = str(p_item.get("last_sync_source") or "seed_parquet")
-                        break
-            except Exception:
-                last_gold_source = "seed_parquet"
+            last_gold_source = "seed_parquet"
+            if self.profiles_file.exists():
+                try:
+                    with open(self.profiles_file, "r", encoding="utf-8") as pf:
+                        p_state = json.load(pf)
+                    for p_item in p_state.get("profiles") or []:
+                        if p_item.get("id") == "gold":
+                            last_gold_source = str(p_item.get("last_sync_source") or "seed_parquet")
+                            break
+                except Exception:
+                    last_gold_source = "seed_parquet"
 
-        if seed_parquet.exists():
-            if not gold_parquet.exists():
-                shutil.copy2(seed_parquet, gold_parquet)
-            else:
+            if seed_parquet.exists():
+                if not gold_parquet.exists():
+                    shutil.copy2(seed_parquet, gold_parquet)
+                else:
+                    try:
+                        import pyarrow.parquet as pq
+                        existing_cols = set(pq.read_schema(gold_parquet).names)
+                        missing_cols = required_pq_cols - existing_cols
+                    except Exception:
+                        missing_cols = required_pq_cols
+                    if missing_cols:
+                        if last_gold_source == "seed_parquet":
+                            shutil.copy2(seed_parquet, gold_parquet)
+                        else:
+                            try:
+                                from .weekly_aggregator import upgrade_parquet_weekly_in_place
+                                upgrade_parquet_weekly_in_place(gold_parquet, source_label=last_gold_source)
+                            except Exception:
+                                shutil.copy2(seed_parquet, gold_parquet)
+
+            # Auto-upgrade any other custom profile Parquet files in datasets_dir missing WEEKLY columns
+            for pq_file in self.datasets_dir.glob("*.parquet"):
+                if pq_file.name == "gold.parquet":
+                    continue
                 try:
                     import pyarrow.parquet as pq
-                    existing_cols = set(pq.read_schema(gold_parquet).names)
-                    missing_cols = required_pq_cols - existing_cols
+                    cols_set = set(pq.read_schema(pq_file).names)
+                    if required_pq_cols - cols_set:
+                        from .weekly_aggregator import upgrade_parquet_weekly_in_place
+                        upgrade_parquet_weekly_in_place(pq_file, source_label="weekly_upgrade")
                 except Exception:
-                    missing_cols = required_pq_cols
-                if missing_cols:
-                    if last_gold_source == "seed_parquet":
-                        shutil.copy2(seed_parquet, gold_parquet)
-                    else:
-                        try:
-                            from .weekly_aggregator import upgrade_parquet_weekly_in_place
-                            upgrade_parquet_weekly_in_place(gold_parquet, source_label=last_gold_source)
-                        except Exception:
-                            shutil.copy2(seed_parquet, gold_parquet)
+                    continue
 
-        # Auto-upgrade any other custom profile Parquet files in datasets_dir missing WEEKLY columns
-        for pq_file in self.datasets_dir.glob("*.parquet"):
-            if pq_file.name == "gold.parquet":
-                continue
-            try:
-                import pyarrow.parquet as pq
-                cols_set = set(pq.read_schema(pq_file).names)
-                if required_pq_cols - cols_set:
-                    from .weekly_aggregator import upgrade_parquet_weekly_in_place
-                    upgrade_parquet_weekly_in_place(pq_file, source_label="weekly_upgrade")
-            except Exception:
-                continue
+            # Seed profiles.json
+            if not self.profiles_file.exists():
+                self._write_json_atomic(
+                    self.profiles_file,
+                    {
+                        "active_profile_id": "gold",
+                        "profiles": [DEFAULT_GOLD_PROFILE],
+                    },
+                )
 
-        # Seed profiles.json
-        if not self.profiles_file.exists():
-            self._write_json_atomic(
-                self.profiles_file,
-                {
-                    "active_profile_id": "gold",
-                    "profiles": [DEFAULT_GOLD_PROFILE],
-                },
+            # Seed saved_formulas.json
+            if not self.formulas_file.exists():
+                seed_formulas_path = SEEDS_DIR / "saved_formulas.json"
+                if seed_formulas_path.exists():
+                    shutil.copy2(seed_formulas_path, self.formulas_file)
+                else:
+                    self._write_json_atomic(self.formulas_file, DEFAULT_SAVED_FORMULAS)
+
+            # Seed or auto-upgrade priority_chains.json (preserving 100% of discovery slots, ensembles & user custom-* chains!)
+            from .smart_narrowing import (
+                ALL_DISCOVERY_SLOT_IDS,
+                DEFAULT_PRIORITY_CHAINS,
+                DEFAULT_WEEKLY_PRIORITY_CHAINS,
+                ENSEMBLE_SPECS_BY_ID,
+                PRIORITY_CHAINS_SCHEMA_VERSION,
             )
 
-        # Seed saved_formulas.json
-        if not self.formulas_file.exists():
-            seed_formulas_path = SEEDS_DIR / "saved_formulas.json"
-            if seed_formulas_path.exists():
-                shutil.copy2(seed_formulas_path, self.formulas_file)
-            else:
-                self._write_json_atomic(self.formulas_file, DEFAULT_SAVED_FORMULAS)
+            valid_daily_ens = {
+                eid for eid, esp in ENSEMBLE_SPECS_BY_ID.items() if esp["timeframe"] == "daily"
+            }
+            valid_weekly_ens = {
+                eid for eid, esp in ENSEMBLE_SPECS_BY_ID.items() if esp["timeframe"] == "weekly"
+            }
 
-        # Seed or auto-upgrade priority_chains.json (preserving 100% of discovery slots & user custom-* chains!)
-        from .smart_narrowing import (
-            ALL_DISCOVERY_SLOT_IDS,
-            DEFAULT_PRIORITY_CHAINS,
-            DEFAULT_WEEKLY_PRIORITY_CHAINS,
-            PRIORITY_CHAINS_SCHEMA_VERSION,
-        )
-
-        if not self.chains_file.exists():
-            seeded = self._normalize_and_order_chains([])
-            self._write_json_atomic(
-                self.chains_file,
-                {
-                    "schema_version": PRIORITY_CHAINS_SCHEMA_VERSION,
-                    "active_chain_id": DEFAULT_PRIORITY_CHAINS[0]["id"],
-                    "active_weekly_chain_id": DEFAULT_WEEKLY_PRIORITY_CHAINS[0]["id"],
-                    "chains": seeded,
-                },
-            )
-        else:
-            try:
-                with open(self.chains_file, "r", encoding="utf-8") as f:
-                    c_state = json.load(f)
-                cur_ver = int(c_state.get("schema_version", 1))
-                raw_chains = c_state.get("chains") or []
-                existing_ids = {str(c.get("id") or "") for c in raw_chains}
-                missing_disc = set(ALL_DISCOVERY_SLOT_IDS.keys()) - existing_ids
-                if cur_ver < PRIORITY_CHAINS_SCHEMA_VERSION or missing_disc:
-                    merged = self._normalize_and_order_chains(raw_chains)
-                    prev_daily_active = str(c_state.get("active_chain_id") or "")
-                    if not any(c["id"] == prev_daily_active and c.get("timeframe") == "daily" for c in merged):
-                        prev_daily_active = DEFAULT_PRIORITY_CHAINS[0]["id"]
-                    prev_weekly_active = str(c_state.get("active_weekly_chain_id") or "")
-                    if not any(c["id"] == prev_weekly_active and c.get("timeframe") == "weekly" for c in merged):
-                        prev_weekly_active = DEFAULT_WEEKLY_PRIORITY_CHAINS[0]["id"]
-
-                    self._write_json_atomic(
-                        self.chains_file,
-                        {
-                            "schema_version": PRIORITY_CHAINS_SCHEMA_VERSION,
-                            "active_chain_id": prev_daily_active,
-                            "active_weekly_chain_id": prev_weekly_active,
-                            "chains": merged,
-                        },
-                    )
-            except Exception:
+            if not self.chains_file.exists() or self.chains_file.stat().st_size == 0:
                 seeded = self._normalize_and_order_chains([])
                 self._write_json_atomic(
                     self.chains_file,
@@ -306,14 +280,84 @@ class StorageManager:
                         "chains": seeded,
                     },
                 )
+            else:
+                try:
+                    with open(self.chains_file, "r", encoding="utf-8") as f:
+                        c_state = json.load(f)
+                    cur_ver = int(c_state.get("schema_version") or 1)
+                    raw_chains = c_state.get("chains") or []
+                    existing_ids = {str(c.get("id") or "") for c in raw_chains if isinstance(c, dict)}
+                    missing_disc = set(ALL_DISCOVERY_SLOT_IDS.keys()) - existing_ids
+                    if cur_ver < PRIORITY_CHAINS_SCHEMA_VERSION or missing_disc:
+                        merged = self._normalize_and_order_chains(raw_chains)
+                        valid_daily_ids = {
+                            c["id"] for c in merged if c.get("timeframe") == "daily"
+                        } | valid_daily_ens
+                        valid_weekly_ids = {
+                            c["id"] for c in merged if c.get("timeframe") == "weekly"
+                        } | valid_weekly_ens
+
+                        prev_daily_active = str(c_state.get("active_chain_id") or "")
+                        if prev_daily_active not in valid_daily_ids:
+                            prev_daily_active = DEFAULT_PRIORITY_CHAINS[0]["id"]
+                        prev_weekly_active = str(c_state.get("active_weekly_chain_id") or "")
+                        if prev_weekly_active not in valid_weekly_ids:
+                            prev_weekly_active = DEFAULT_WEEKLY_PRIORITY_CHAINS[0]["id"]
+
+                        self._write_json_atomic(
+                            self.chains_file,
+                            {
+                                "schema_version": PRIORITY_CHAINS_SCHEMA_VERSION,
+                                "active_chain_id": prev_daily_active,
+                                "active_weekly_chain_id": prev_weekly_active,
+                                "chains": merged,
+                            },
+                        )
+                except json.JSONDecodeError:
+                    try:
+                        bak = self.chains_file.with_suffix(".json.corrupt.bak")
+                        shutil.copy2(self.chains_file, bak)
+                    except Exception:
+                        pass
+                    seeded = self._normalize_and_order_chains([])
+                    self._write_json_atomic(
+                        self.chains_file,
+                        {
+                            "schema_version": PRIORITY_CHAINS_SCHEMA_VERSION,
+                            "active_chain_id": DEFAULT_PRIORITY_CHAINS[0]["id"],
+                            "active_weekly_chain_id": DEFAULT_WEEKLY_PRIORITY_CHAINS[0]["id"],
+                            "chains": seeded,
+                        },
+                    )
 
     @staticmethod
     def _write_json_atomic(target: Path, data: Any) -> None:
-        target.parent.mkdir(parents=True, exist_ok=True)
-        tmp = target.with_suffix(".json.tmp")
-        with open(tmp, "w", encoding="utf-8") as f:
-            json.dump(data, f, ensure_ascii=False, indent=2)
-        os.replace(tmp, target)
+        with _STORAGE_IO_LOCK:
+            target.parent.mkdir(parents=True, exist_ok=True)
+            tmp = target.parent / (
+                f".{target.name}.{os.getpid()}.{threading.get_ident()}.{uuid.uuid4().hex[:8]}.tmp"
+            )
+            try:
+                with open(tmp, "w", encoding="utf-8") as f:
+                    json.dump(data, f, ensure_ascii=False, indent=2)
+                    f.flush()
+                    os.fsync(f.fileno())
+                os.replace(tmp, target)
+                try:
+                    dir_fd = os.open(str(target.parent), os.O_RDONLY)
+                    try:
+                        os.fsync(dir_fd)
+                    finally:
+                        os.close(dir_fd)
+                except OSError:
+                    pass
+            except Exception:
+                try:
+                    if tmp.exists():
+                        tmp.unlink()
+                except OSError:
+                    pass
+                raise
 
     def parquet_path(self, profile_id: str) -> Path:
         safe_id = re.sub(r"[^a-zA-Z0-9_-]", "_", profile_id.strip().lower())
@@ -524,6 +568,63 @@ class StorageManager:
 
     # ---- Smart Priority Chains (Isolated by timeframe: 'daily' | 'weekly', with Locked Built-ins & Discovery Slots 1 & 2) ----
     @staticmethod
+    def _sanitize_chain_steps(raw_steps: Optional[List[Dict[str, Any]]]) -> List[Dict[str, Any]]:
+        import math
+
+        cleaned: List[Dict[str, Any]] = []
+        for s in raw_steps or []:
+            if not isinstance(s, dict):
+                continue
+            col_key = str(s.get("col_key") or "").strip()
+            if not col_key:
+                continue
+            try:
+                parsed_tol = float(s.get("tolerance") or 0.0)
+                if not math.isfinite(parsed_tol) or parsed_tol < 0.0:
+                    parsed_tol = 0.0
+            except (TypeError, ValueError):
+                parsed_tol = 0.0
+
+            tol = float(parsed_tol) if parsed_tol > 0.0 else 0.0
+            mode = "range" if tol > 0.0 else "exact"
+            step_item: Dict[str, Any] = {
+                "col_key": col_key,
+                "mode": mode,
+                "tolerance": tol,
+                "enabled": bool(s.get("enabled", True)),
+            }
+            if "label" in s:
+                raw_lbl = s.get("label")
+                step_item["label"] = (
+                    raw_lbl.strip() if (isinstance(raw_lbl, str) and raw_lbl.strip()) else None
+                )
+            cleaned.append(step_item)
+        return cleaned
+
+    @staticmethod
+    def _resolve_min_rows_value(
+        source: Optional[Dict[str, Any]],
+        min_rows: Optional[int] = None,
+        min_samples: Optional[int] = None,
+        timeframe: str = "daily",
+    ) -> int:
+        fallback = 4 if str(timeframe or "daily").strip().lower() == "weekly" else 5
+        for candidate in (
+            min_rows,
+            min_samples,
+            (source or {}).get("min_rows"),
+            (source or {}).get("min_samples"),
+        ):
+            if candidate is not None:
+                try:
+                    parsed = int(candidate)
+                    if parsed >= 1:
+                        return parsed
+                except (TypeError, ValueError):
+                    continue
+        return fallback
+
+    @staticmethod
     def _normalize_and_order_chains(raw_chains: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
         import copy
         from .smart_narrowing import (
@@ -543,6 +644,8 @@ class StorageManager:
         seen_custom: set[str] = set()
 
         for ch in raw_chains or []:
+            if not isinstance(ch, dict):
+                continue
             c_copy = copy.deepcopy(ch)
             cid = str(c_copy.get("id") or "").strip()
             if not cid or cid in ALL_BUILTIN_CHAIN_IDS or cid in ALL_ENSEMBLE_CHAIN_IDS or c_copy.get("is_ensemble"):
@@ -550,12 +653,24 @@ class StorageManager:
                 continue
             if cid in ALL_DISCOVERY_SLOT_IDS:
                 tf_key, slot_num, _, badge_code = ALL_DISCOVERY_SLOT_IDS[cid]
-                steps_list = list(c_copy.get("steps") or [])
+                steps_list = StorageManager._sanitize_chain_steps(c_copy.get("steps"))
                 is_emp = bool(c_copy.get("is_empty", False)) or len(steps_list) == 0
                 if is_emp:
-                    disc_by_id[cid] = build_empty_discovery_slot(cid)
+                    emp_slot = build_empty_discovery_slot(cid)
+                    emp_slot["min_rows"] = int(emp_slot["min_samples"])
+                    disc_by_id[cid] = emp_slot
                 else:
-                    disc_by_id[cid] = {
+                    slot_min = StorageManager._resolve_min_rows_value(
+                        c_copy, timeframe=tf_key
+                    )
+                    ord_mode = (
+                        "largest_freq"
+                        if str(c_copy.get("order_mode") or "").strip() == "largest_freq"
+                        else "priority"
+                    )
+                    raw_cap = c_copy.get("max_cap")
+                    clean_cap = int(raw_cap) if (raw_cap is not None and int(raw_cap) > 0) else None
+                    slot_obj: Dict[str, Any] = {
                         "id": cid,
                         "timeframe": tf_key,
                         "locked_builtin": False,
@@ -565,36 +680,56 @@ class StorageManager:
                         "slot_type": f"discovery_{slot_num}",
                         "name": build_discovery_slot_title(cid, steps_list, c_copy.get("name")),
                         "method_badge": str(c_copy.get("method_badge") or badge_code),
-                        "order_mode": str(c_copy.get("order_mode") or "priority"),
-                        "min_samples": int(c_copy.get("min_samples") or (4 if tf_key == "weekly" else 5)),
-                        "max_cap": c_copy.get("max_cap"),
+                        "order_mode": ord_mode,
+                        "min_samples": slot_min,
+                        "min_rows": slot_min,
+                        "max_cap": clean_cap,
                         "steps": steps_list,
                     }
+                    if c_copy.get("updated_at"):
+                        slot_obj["updated_at"] = str(c_copy["updated_at"])
+                    disc_by_id[cid] = slot_obj
                 continue
 
             if cid in seen_custom:
                 continue
             seen_custom.add(cid)
             ch_tf = "weekly" if str(c_copy.get("timeframe") or "daily").strip().lower() == "weekly" else "daily"
+            cust_min = StorageManager._resolve_min_rows_value(c_copy, timeframe=ch_tf)
             c_copy["timeframe"] = ch_tf
             c_copy["locked_builtin"] = False
             c_copy["is_discovery_slot"] = False
             c_copy["is_empty"] = False
             c_copy["slot_type"] = "custom"
-            c_copy["order_mode"] = str(c_copy.get("order_mode") or "priority")
+            c_copy["order_mode"] = (
+                "largest_freq"
+                if str(c_copy.get("order_mode") or "").strip() == "largest_freq"
+                else "priority"
+            )
+            c_copy["min_samples"] = cust_min
+            c_copy["min_rows"] = cust_min
+            c_copy["steps"] = StorageManager._sanitize_chain_steps(c_copy.get("steps"))
             if ch_tf == "weekly":
                 custom_weekly.append(c_copy)
             else:
                 custom_daily.append(c_copy)
 
         daily_out: List[Dict[str, Any]] = copy.deepcopy(DEFAULT_PRIORITY_CHAINS)
+        for b_item in daily_out:
+            b_item["min_rows"] = int(b_item["min_samples"])
         for slot_id, _, _, _ in DISCOVERY_SLOT_SPECS["daily"]:
-            daily_out.append(disc_by_id.get(slot_id) or build_empty_discovery_slot(slot_id))
+            slot_item = disc_by_id.get(slot_id) or build_empty_discovery_slot(slot_id)
+            slot_item["min_rows"] = int(slot_item["min_samples"])
+            daily_out.append(slot_item)
         daily_out.extend(custom_daily)
 
         weekly_out: List[Dict[str, Any]] = copy.deepcopy(DEFAULT_WEEKLY_PRIORITY_CHAINS)
+        for b_item in weekly_out:
+            b_item["min_rows"] = int(b_item["min_samples"])
         for slot_id, _, _, _ in DISCOVERY_SLOT_SPECS["weekly"]:
-            weekly_out.append(disc_by_id.get(slot_id) or build_empty_discovery_slot(slot_id))
+            slot_item = disc_by_id.get(slot_id) or build_empty_discovery_slot(slot_id)
+            slot_item["min_rows"] = int(slot_item["min_samples"])
+            weekly_out.append(slot_item)
         weekly_out.extend(custom_weekly)
 
         return daily_out + weekly_out
@@ -602,33 +737,110 @@ class StorageManager:
     def load_chains_state(self, timeframe: str = "daily") -> Dict[str, Any]:
         from .smart_narrowing import build_virtual_ensemble_chains
 
-        self.ensure_initialized()
-        tf = "weekly" if str(timeframe or "daily").strip().lower() == "weekly" else "daily"
-        with open(self.chains_file, "r", encoding="utf-8") as f:
-            state = json.load(f)
+        with _STORAGE_IO_LOCK:
+            self.ensure_initialized()
+            tf = "weekly" if str(timeframe or "daily").strip().lower() == "weekly" else "daily"
+            with open(self.chains_file, "r", encoding="utf-8") as f:
+                state = json.load(f)
 
-        persisted_chains = self._normalize_and_order_chains(state.get("chains") or [])
-        daily_chains = [c for c in persisted_chains if c["timeframe"] == "daily"] + build_virtual_ensemble_chains("daily")
-        weekly_chains = [c for c in persisted_chains if c["timeframe"] == "weekly"] + build_virtual_ensemble_chains("weekly")
-        all_chains = daily_chains + weekly_chains
+            persisted_chains = self._normalize_and_order_chains(state.get("chains") or [])
+            daily_ens = build_virtual_ensemble_chains("daily")
+            for ec in daily_ens:
+                ec["min_rows"] = int(ec["min_samples"])
+            weekly_ens = build_virtual_ensemble_chains("weekly")
+            for ec in weekly_ens:
+                ec["min_rows"] = int(ec["min_samples"])
 
-        daily_active_id = str(state.get("active_chain_id") or daily_chains[0]["id"])
-        daily_active = next((c for c in daily_chains if c["id"] == daily_active_id), daily_chains[0])
+            daily_chains = [c for c in persisted_chains if c["timeframe"] == "daily"] + daily_ens
+            weekly_chains = [c for c in persisted_chains if c["timeframe"] == "weekly"] + weekly_ens
+            all_chains = daily_chains + weekly_chains
 
-        weekly_active_id = str(state.get("active_weekly_chain_id") or weekly_chains[0]["id"])
-        weekly_active = next((c for c in weekly_chains if c["id"] == weekly_active_id), weekly_chains[0])
+            daily_active_id = str(state.get("active_chain_id") or daily_chains[0]["id"])
+            daily_active = next((c for c in daily_chains if c["id"] == daily_active_id), daily_chains[0])
 
-        tf_chains = weekly_chains if tf == "weekly" else daily_chains
-        tf_active = weekly_active if tf == "weekly" else daily_active
+            weekly_active_id = str(state.get("active_weekly_chain_id") or weekly_chains[0]["id"])
+            weekly_active = next((c for c in weekly_chains if c["id"] == weekly_active_id), weekly_chains[0])
+
+            tf_chains = weekly_chains if tf == "weekly" else daily_chains
+            tf_active = weekly_active if tf == "weekly" else daily_active
+
+            return {
+                "timeframe": tf,
+                "active_chain_id": tf_active["id"],
+                "active_daily_chain_id": daily_active["id"],
+                "active_weekly_chain_id": weekly_active["id"],
+                "active_chain": tf_active,
+                "chains": tf_chains,
+                "daily_chains": daily_chains,
+                "weekly_chains": weekly_chains,
+                "all_chains": all_chains,
+                "chains_file": str(self.chains_file),
+            }
+
+    def _verify_persisted_chains_on_disk(
+        self,
+        expected_daily_active: str,
+        expected_weekly_active: str,
+        persisted_at: str,
+        expected_saved_id: Optional[str] = None,
+        expected_min_rows: Optional[int] = None,
+        expected_steps_count: Optional[int] = None,
+        expected_order_mode: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        if not self.chains_file.exists():
+            raise IOError(f"فایل {self.chains_file} پس از ذخیره روی دیسک یافت نشد.")
+        size_bytes = int(self.chains_file.stat().st_size)
+        if size_bytes <= 0:
+            raise IOError(f"فایل {self.chains_file} روی دیسک خالی نوشته شد.")
+
+        with open(self.chains_file, "r", encoding="utf-8") as vf:
+            disk_state = json.load(vf)
+
+        if str(disk_state.get("active_chain_id") or "") != expected_daily_active:
+            raise IOError("عدم تطابق active_chain_id روزانه هنگام بازخوانی اتمیک از دیسک.")
+        if str(disk_state.get("active_weekly_chain_id") or "") != expected_weekly_active:
+            raise IOError("عدم تطابق active_weekly_chain_id هفتگی هنگام بازخوانی اتمیک از دیسک.")
+
+        verified_slot: Optional[Dict[str, Any]] = None
+        if expected_saved_id:
+            verified_slot = next(
+                (
+                    c
+                    for c in (disk_state.get("chains") or [])
+                    if isinstance(c, dict) and c.get("id") == expected_saved_id
+                ),
+                None,
+            )
+            if verified_slot is None:
+                raise IOError(f"اسلات '{expected_saved_id}' پس از ذخیره در فایل دیسک یافت نشد.")
+            if expected_min_rows is not None and not verified_slot.get("is_empty"):
+                disk_min = self._resolve_min_rows_value(
+                    verified_slot, timeframe=str(verified_slot.get("timeframe") or "daily")
+                )
+                if disk_min != int(expected_min_rows):
+                    raise IOError(
+                        f"عدم تطابق min_rows اسلات '{expected_saved_id}' روی دیسک ({disk_min} != {expected_min_rows})."
+                    )
+            if expected_steps_count is not None and not verified_slot.get("is_empty"):
+                disk_steps_n = len(verified_slot.get("steps") or [])
+                if disk_steps_n != int(expected_steps_count):
+                    raise IOError(
+                        f"عدم تطابق تعداد پله‌های اسلات '{expected_saved_id}' روی دیسک ({disk_steps_n} != {expected_steps_count})."
+                    )
+            if expected_order_mode is not None and not verified_slot.get("is_empty"):
+                disk_ord = str(verified_slot.get("order_mode") or "priority")
+                if disk_ord != expected_order_mode:
+                    raise IOError(
+                        f"عدم تطابق order_mode اسلات '{expected_saved_id}' روی دیسک ({disk_ord} != {expected_order_mode})."
+                    )
 
         return {
-            "timeframe": tf,
-            "active_chain_id": tf_active["id"],
-            "active_daily_chain_id": daily_active["id"],
-            "active_weekly_chain_id": weekly_active["id"],
-            "active_chain": tf_active,
-            "chains": tf_chains,
-            "all_chains": all_chains,
+            "persisted": True,
+            "chains_file": str(self.chains_file),
+            "chains_file_size_bytes": size_bytes,
+            "persisted_at": persisted_at,
+            "saved_chain_id": expected_saved_id,
+            "saved_chain": verified_slot,
         }
 
     def save_chain_or_activate(
@@ -638,6 +850,8 @@ class StorageManager:
         method_badge: Optional[str] = None,
         order_mode: Optional[str] = None,
         min_samples: Optional[int] = None,
+        min_rows: Optional[int] = None,
+        active_chain_id: Optional[str] = None,
         max_cap: Optional[int] = None,
         steps: Optional[List[Dict[str, Any]]] = None,
         reset_defaults: bool = False,
@@ -656,64 +870,316 @@ class StorageManager:
             build_empty_discovery_slot,
         )
 
-        tf = "weekly" if str(timeframe or "daily").strip().lower() == "weekly" else "daily"
-        full_state = self.load_chains_state(timeframe=tf)
-        all_chains: List[Dict[str, Any]] = list(full_state["all_chains"])
-        daily_active_id = full_state["active_daily_chain_id"]
-        weekly_active_id = full_state["active_weekly_chain_id"]
+        with _STORAGE_IO_LOCK:
+            tf = "weekly" if str(timeframe or "daily").strip().lower() == "weekly" else "daily"
+            full_state = self.load_chains_state(timeframe=tf)
+            all_chains: List[Dict[str, Any]] = list(full_state["all_chains"])
+            daily_active_id = full_state["active_daily_chain_id"]
+            weekly_active_id = full_state["active_weekly_chain_id"]
+            now_iso = datetime.datetime.now(datetime.timezone.utc).isoformat()
 
-        if reset_defaults:
-            other_tf_chains = [c for c in all_chains if c.get("timeframe") != tf and not c.get("is_ensemble")]
-            normalized = self._normalize_and_order_chains(other_tf_chains)
-            if tf == "weekly":
-                weekly_active_id = DEFAULT_WEEKLY_PRIORITY_CHAINS[0]["id"]
-            else:
-                daily_active_id = DEFAULT_PRIORITY_CHAINS[0]["id"]
-            self._write_json_atomic(
-                self.chains_file,
-                {
-                    "schema_version": PRIORITY_CHAINS_SCHEMA_VERSION,
-                    "active_chain_id": daily_active_id,
-                    "active_weekly_chain_id": weekly_active_id,
-                    "chains": normalized,
-                },
-            )
-            return self.load_chains_state(timeframe=tf)
+            def _valid_ids_for_tf(target_tf: str, norm_chains: List[Dict[str, Any]]) -> set[str]:
+                return {
+                    c["id"] for c in norm_chains if c.get("timeframe") == target_tf
+                } | {
+                    eid for eid, esp in ENSEMBLE_SPECS_BY_ID.items() if esp["timeframe"] == target_tf
+                }
 
-        if delete_chain_id:
-            del_id = str(delete_chain_id).strip()
-            if del_id in ALL_BUILTIN_CHAIN_IDS or del_id in ALL_ENSEMBLE_CHAIN_IDS:
-                raise ValueError("فرمول‌های پایه و توافقی قفل هستند و قابل حذف نمی‌باشند.")
-
-            if del_id in ALL_DISCOVERY_SLOT_IDS:
-                slot_tf, _, _, _ = ALL_DISCOVERY_SLOT_IDS[del_id]
-                all_chains = [
-                    build_empty_discovery_slot(del_id) if c["id"] == del_id else c
-                    for c in all_chains
-                ]
-                if slot_tf == "weekly" and weekly_active_id == del_id:
+            if reset_defaults:
+                other_tf_chains = [c for c in all_chains if c.get("timeframe") != tf and not c.get("is_ensemble")]
+                normalized = self._normalize_and_order_chains(other_tf_chains)
+                if tf == "weekly":
                     weekly_active_id = DEFAULT_WEEKLY_PRIORITY_CHAINS[0]["id"]
-                elif slot_tf == "daily" and daily_active_id == del_id:
+                else:
                     daily_active_id = DEFAULT_PRIORITY_CHAINS[0]["id"]
-                eff_tf = slot_tf
+                self._write_json_atomic(
+                    self.chains_file,
+                    {
+                        "schema_version": PRIORITY_CHAINS_SCHEMA_VERSION,
+                        "active_chain_id": daily_active_id,
+                        "active_weekly_chain_id": weekly_active_id,
+                        "updated_at": now_iso,
+                        "chains": normalized,
+                    },
+                )
+                verify_meta = self._verify_persisted_chains_on_disk(
+                    expected_daily_active=daily_active_id,
+                    expected_weekly_active=weekly_active_id,
+                    persisted_at=now_iso,
+                )
+                return {**self.load_chains_state(timeframe=tf), **verify_meta}
+
+            if delete_chain_id:
+                del_id = str(delete_chain_id).strip()
+                if del_id in ALL_BUILTIN_CHAIN_IDS or del_id in ALL_ENSEMBLE_CHAIN_IDS:
+                    raise ValueError("فرمول‌های پایه و توافقی قفل هستند و قابل حذف نمی‌باشند.")
+
+                if del_id in ALL_DISCOVERY_SLOT_IDS:
+                    slot_tf, _, _, _ = ALL_DISCOVERY_SLOT_IDS[del_id]
+                    emp_slot = build_empty_discovery_slot(del_id)
+                    emp_slot["min_rows"] = int(emp_slot["min_samples"])
+                    all_chains = [
+                        emp_slot if c["id"] == del_id else c
+                        for c in all_chains
+                    ]
+                    if slot_tf == "weekly" and weekly_active_id == del_id:
+                        weekly_active_id = DEFAULT_WEEKLY_PRIORITY_CHAINS[0]["id"]
+                    elif slot_tf == "daily" and daily_active_id == del_id:
+                        daily_active_id = DEFAULT_PRIORITY_CHAINS[0]["id"]
+                    eff_tf = slot_tf
+                else:
+                    target_del = next((c for c in all_chains if c["id"] == del_id), None)
+                    if target_del and (target_del.get("locked_builtin") or target_del.get("is_ensemble")):
+                        raise ValueError("فرمول قفل‌شده قابل حذف نمی‌باشد.")
+                    eff_tf = str(target_del.get("timeframe") if target_del else tf).lower()
+                    all_chains = [c for c in all_chains if c["id"] != del_id]
+
+                normalized = self._normalize_and_order_chains(all_chains)
+                rem_daily_ids = _valid_ids_for_tf("daily", normalized)
+                rem_weekly_ids = _valid_ids_for_tf("weekly", normalized)
+                if daily_active_id not in rem_daily_ids:
+                    daily_active_id = DEFAULT_PRIORITY_CHAINS[0]["id"]
+                if weekly_active_id not in rem_weekly_ids:
+                    weekly_active_id = DEFAULT_WEEKLY_PRIORITY_CHAINS[0]["id"]
+
+                self._write_json_atomic(
+                    self.chains_file,
+                    {
+                        "schema_version": PRIORITY_CHAINS_SCHEMA_VERSION,
+                        "active_chain_id": daily_active_id,
+                        "active_weekly_chain_id": weekly_active_id,
+                        "updated_at": now_iso,
+                        "chains": normalized,
+                    },
+                )
+                out_tf = eff_tf if eff_tf in ("daily", "weekly") else tf
+                verify_meta = self._verify_persisted_chains_on_disk(
+                    expected_daily_active=daily_active_id,
+                    expected_weekly_active=weekly_active_id,
+                    persisted_at=now_iso,
+                )
+                return {**self.load_chains_state(timeframe=out_tf), **verify_meta}
+
+            eff_min_input = min_rows if min_rows is not None else min_samples
+            has_mutation = any(
+                v is not None for v in (steps, name, method_badge, eff_min_input, order_mode, max_cap)
+            )
+            eff_chain_id = str(chain_id).strip() if chain_id else None
+            req_active_id = str(active_chain_id).strip() if active_chain_id else None
+            if not eff_chain_id and req_active_id and not has_mutation:
+                eff_chain_id = req_active_id
+
+            # Pure activation request (no mutation fields passed)
+            if eff_chain_id and not has_mutation:
+                target_ch = next((c for c in all_chains if c["id"] == eff_chain_id), None)
+                if target_ch is None:
+                    raise KeyError(f"فرمول اولویت '{eff_chain_id}' یافت نشد.")
+                eff_tf = "weekly" if str(target_ch.get("timeframe") or tf).lower() == "weekly" else "daily"
+                if eff_tf == "weekly":
+                    weekly_active_id = eff_chain_id
+                else:
+                    daily_active_id = eff_chain_id
+                normalized = self._normalize_and_order_chains(all_chains)
+                self._write_json_atomic(
+                    self.chains_file,
+                    {
+                        "schema_version": PRIORITY_CHAINS_SCHEMA_VERSION,
+                        "active_chain_id": daily_active_id,
+                        "active_weekly_chain_id": weekly_active_id,
+                        "updated_at": now_iso,
+                        "chains": normalized,
+                    },
+                )
+                verify_meta = self._verify_persisted_chains_on_disk(
+                    expected_daily_active=daily_active_id,
+                    expected_weekly_active=weekly_active_id,
+                    persisted_at=now_iso,
+                )
+                return {**self.load_chains_state(timeframe=eff_tf), **verify_meta}
+
+            # Strict lock guard: built-in base formulas & virtual ensembles can NEVER be overwritten!
+            if eff_chain_id and (
+                eff_chain_id in ALL_BUILTIN_CHAIN_IDS or eff_chain_id in ALL_ENSEMBLE_CHAIN_IDS
+            ):
+                raise ValueError(
+                    "فرمول‌های پایه و توافقی قفل هستند و قابل بازنویسی نمی‌باشند؛ تغییرات را در «فرمول کشف ۱»، «فرمول کشف ۲» یا «فرمول جدید» ذخیره کنید."
+                )
+
+            # Saving into permanent Discovery Slot 1 or Discovery Slot 2
+            if eff_chain_id and eff_chain_id in ALL_DISCOVERY_SLOT_IDS:
+                slot_tf, slot_num, _, badge_code = ALL_DISCOVERY_SLOT_IDS[eff_chain_id]
+                existing_slot = (
+                    next((c for c in all_chains if c["id"] == eff_chain_id), None)
+                    or build_empty_discovery_slot(eff_chain_id)
+                )
+                raw_steps = steps if steps is not None else list(existing_slot.get("steps") or [])
+                clean_steps = self._sanitize_chain_steps(raw_steps)
+                is_emp = len(clean_steps) == 0
+                if is_emp:
+                    updated_slot = build_empty_discovery_slot(eff_chain_id)
+                    updated_slot["min_rows"] = int(updated_slot["min_samples"])
+                    slot_min_val = int(updated_slot["min_rows"])
+                    slot_ord_mode = "priority"
+                else:
+                    slot_min_val = self._resolve_min_rows_value(
+                        existing_slot,
+                        min_rows=min_rows,
+                        min_samples=min_samples,
+                        timeframe=slot_tf,
+                    )
+                    slot_ord_mode = (
+                        "largest_freq"
+                        if str(order_mode or existing_slot.get("order_mode") or "priority").strip()
+                        == "largest_freq"
+                        else "priority"
+                    )
+                    updated_slot = {
+                        "id": eff_chain_id,
+                        "timeframe": slot_tf,
+                        "locked_builtin": False,
+                        "is_discovery_slot": True,
+                        "discovery_slot": slot_num,
+                        "is_empty": False,
+                        "slot_type": f"discovery_{slot_num}",
+                        "name": build_discovery_slot_title(eff_chain_id, clean_steps, name),
+                        "method_badge": method_badge or existing_slot.get("method_badge") or badge_code,
+                        "order_mode": slot_ord_mode,
+                        "min_samples": slot_min_val,
+                        "min_rows": slot_min_val,
+                        "max_cap": (
+                            (int(max_cap) if int(max_cap) > 0 else None)
+                            if max_cap is not None
+                            else existing_slot.get("max_cap")
+                        ),
+                        "steps": clean_steps,
+                        "updated_at": now_iso,
+                    }
+                all_chains = [updated_slot if c["id"] == eff_chain_id else c for c in all_chains]
+                normalized = self._normalize_and_order_chains(all_chains)
+                valid_tf_ids = _valid_ids_for_tf(slot_tf, normalized)
+                chosen_active = (
+                    req_active_id
+                    if (req_active_id and req_active_id in valid_tf_ids)
+                    else eff_chain_id
+                )
+                if slot_tf == "weekly":
+                    weekly_active_id = chosen_active
+                else:
+                    daily_active_id = chosen_active
+
+                self._write_json_atomic(
+                    self.chains_file,
+                    {
+                        "schema_version": PRIORITY_CHAINS_SCHEMA_VERSION,
+                        "active_chain_id": daily_active_id,
+                        "active_weekly_chain_id": weekly_active_id,
+                        "updated_at": now_iso,
+                        "chains": normalized,
+                    },
+                )
+                verify_meta = self._verify_persisted_chains_on_disk(
+                    expected_daily_active=daily_active_id,
+                    expected_weekly_active=weekly_active_id,
+                    persisted_at=now_iso,
+                    expected_saved_id=eff_chain_id,
+                    expected_min_rows=None if is_emp else slot_min_val,
+                    expected_steps_count=None if is_emp else len(clean_steps),
+                    expected_order_mode=None if is_emp else slot_ord_mode,
+                )
+                return {**self.load_chains_state(timeframe=slot_tf), **verify_meta}
+
+            # Updating an existing custom chain or appending a brand-new custom chain (+ فرمول جدید)
+            prefix = "custom-w" if tf == "weekly" else "custom"
+            cid = eff_chain_id or f"{prefix}-{uuid.uuid4().hex[:6]}"
+            existing = next((c for c in all_chains if c["id"] == cid), None)
+            if existing:
+                if existing.get("locked_builtin"):
+                    raise ValueError("فرمول پایه قفل است و قابل بازنویسی نمی‌باشد.")
+                eff_tf = "weekly" if str(existing.get("timeframe") or tf).lower() == "weekly" else "daily"
+                if name is not None:
+                    existing["name"] = name
+                if method_badge is not None:
+                    existing["method_badge"] = method_badge
+                if order_mode is not None:
+                    existing["order_mode"] = (
+                        "largest_freq" if str(order_mode).strip() == "largest_freq" else "priority"
+                    )
+                if eff_min_input is not None:
+                    resolved_m = self._resolve_min_rows_value(
+                        existing,
+                        min_rows=min_rows,
+                        min_samples=min_samples,
+                        timeframe=eff_tf,
+                    )
+                    existing["min_samples"] = resolved_m
+                    existing["min_rows"] = resolved_m
+                if max_cap is not None:
+                    existing["max_cap"] = int(max_cap) if int(max_cap) > 0 else None
+                if steps is not None:
+                    existing["steps"] = self._sanitize_chain_steps(steps)
+                existing["updated_at"] = now_iso
+                tf = eff_tf
+                expected_min = self._resolve_min_rows_value(existing, timeframe=tf)
+                expected_steps_n = len(existing.get("steps") or [])
+                expected_ord = str(existing.get("order_mode") or "priority")
             else:
-                target_del = next((c for c in all_chains if c["id"] == del_id), None)
-                if target_del and (target_del.get("locked_builtin") or target_del.get("is_ensemble")):
-                    raise ValueError("فرمول قفل‌شده قابل حذف نمی‌باشد.")
-                eff_tf = str(target_del.get("timeframe") if target_del else tf).lower()
-                all_chains = [c for c in all_chains if c["id"] != del_id]
+                same_tf_custom_count = sum(
+                    1
+                    for c in all_chains
+                    if c.get("timeframe") == tf
+                    and not c.get("locked_builtin")
+                    and not c.get("is_discovery_slot")
+                )
+                next_disc_num = 3 + same_tf_custom_count
+                clean_steps = self._sanitize_chain_steps(steps)
+                preview_cols = [
+                    str(s.get("col_key") or "").replace("ELE-", "")
+                    for s in clean_steps
+                    if s.get("col_key")
+                ][:4]
+                preview_str = (" · " + " ← ".join(preview_cols)) if preview_cols else ""
+                default_name = f"➕ فرمول کشف {next_disc_num}{preview_str}"
+                default_badge = f"W-DISC-{next_disc_num}" if tf == "weekly" else f"DISC-{next_disc_num}"
+                expected_min = self._resolve_min_rows_value(
+                    None,
+                    min_rows=min_rows,
+                    min_samples=min_samples,
+                    timeframe=tf,
+                )
+                expected_ord = (
+                    "largest_freq"
+                    if str(order_mode or "priority").strip() == "largest_freq"
+                    else "priority"
+                )
+                expected_steps_n = len(clean_steps)
+                all_chains.append(
+                    {
+                        "id": cid,
+                        "timeframe": tf,
+                        "locked_builtin": False,
+                        "is_discovery_slot": False,
+                        "is_empty": False,
+                        "slot_type": "custom",
+                        "name": name or default_name,
+                        "method_badge": method_badge or default_badge,
+                        "order_mode": expected_ord,
+                        "min_samples": expected_min,
+                        "min_rows": expected_min,
+                        "max_cap": int(max_cap) if max_cap else None,
+                        "steps": clean_steps,
+                        "updated_at": now_iso,
+                    }
+                )
 
             normalized = self._normalize_and_order_chains(all_chains)
-            rem_daily_ids = {c["id"] for c in normalized if c.get("timeframe") == "daily"} | {
-                eid for eid, esp in ENSEMBLE_SPECS_BY_ID.items() if esp["timeframe"] == "daily"
-            }
-            rem_weekly_ids = {c["id"] for c in normalized if c.get("timeframe") == "weekly"} | {
-                eid for eid, esp in ENSEMBLE_SPECS_BY_ID.items() if esp["timeframe"] == "weekly"
-            }
-            if daily_active_id not in rem_daily_ids:
-                daily_active_id = DEFAULT_PRIORITY_CHAINS[0]["id"]
-            if weekly_active_id not in rem_weekly_ids:
-                weekly_active_id = DEFAULT_WEEKLY_PRIORITY_CHAINS[0]["id"]
+            valid_tf_ids = _valid_ids_for_tf(tf, normalized)
+            chosen_active = (
+                req_active_id if (req_active_id and req_active_id in valid_tf_ids) else cid
+            )
+            if tf == "weekly":
+                weekly_active_id = chosen_active
+            else:
+                daily_active_id = chosen_active
 
             self._write_json_atomic(
                 self.chains_file,
@@ -721,162 +1187,20 @@ class StorageManager:
                     "schema_version": PRIORITY_CHAINS_SCHEMA_VERSION,
                     "active_chain_id": daily_active_id,
                     "active_weekly_chain_id": weekly_active_id,
+                    "updated_at": now_iso,
                     "chains": normalized,
                 },
             )
-            return self.load_chains_state(timeframe=eff_tf if eff_tf in ("daily", "weekly") else tf)
-
-        has_mutation = any(
-            v is not None for v in (steps, name, method_badge, min_samples, order_mode, max_cap)
-        )
-
-        # Pure activation request (no mutation fields passed)
-        if chain_id and not has_mutation:
-            target_ch = next((c for c in all_chains if c["id"] == chain_id), None)
-            if target_ch is None:
-                raise KeyError(f"فرمول اولویت '{chain_id}' یافت نشد.")
-            eff_tf = "weekly" if str(target_ch.get("timeframe") or tf).lower() == "weekly" else "daily"
-            if eff_tf == "weekly":
-                weekly_active_id = chain_id
-            else:
-                daily_active_id = chain_id
-            self._write_json_atomic(
-                self.chains_file,
-                {
-                    "schema_version": PRIORITY_CHAINS_SCHEMA_VERSION,
-                    "active_chain_id": daily_active_id,
-                    "active_weekly_chain_id": weekly_active_id,
-                    "chains": self._normalize_and_order_chains(all_chains),
-                },
+            verify_meta = self._verify_persisted_chains_on_disk(
+                expected_daily_active=daily_active_id,
+                expected_weekly_active=weekly_active_id,
+                persisted_at=now_iso,
+                expected_saved_id=cid,
+                expected_min_rows=expected_min,
+                expected_steps_count=expected_steps_n,
+                expected_order_mode=expected_ord,
             )
-            return self.load_chains_state(timeframe=eff_tf)
+            return {**self.load_chains_state(timeframe=tf), **verify_meta}
 
-        # Strict lock guard: built-in base formulas & virtual ensembles can NEVER be overwritten!
-        if chain_id and (chain_id in ALL_BUILTIN_CHAIN_IDS or chain_id in ALL_ENSEMBLE_CHAIN_IDS):
-            raise ValueError(
-                "فرمول‌های پایه و توافقی قفل هستند و قابل بازنویسی نمی‌باشند؛ تغییرات را در «فرمول کشف ۱»، «فرمول کشف ۲» یا «فرمول جدید» ذخیره کنید."
-            )
-
-        # Saving into permanent Discovery Slot 1 or Discovery Slot 2
-        if chain_id and chain_id in ALL_DISCOVERY_SLOT_IDS:
-            slot_tf, slot_num, _, badge_code = ALL_DISCOVERY_SLOT_IDS[chain_id]
-            existing_slot = next((c for c in all_chains if c["id"] == chain_id), None) or build_empty_discovery_slot(chain_id)
-            eff_steps = steps if steps is not None else list(existing_slot.get("steps") or [])
-            is_emp = len(eff_steps) == 0
-            if is_emp:
-                updated_slot = build_empty_discovery_slot(chain_id)
-            else:
-                updated_slot = {
-                    "id": chain_id,
-                    "timeframe": slot_tf,
-                    "locked_builtin": False,
-                    "is_discovery_slot": True,
-                    "discovery_slot": slot_num,
-                    "is_empty": False,
-                    "slot_type": f"discovery_{slot_num}",
-                    "name": build_discovery_slot_title(chain_id, eff_steps, name),
-                    "method_badge": method_badge or existing_slot.get("method_badge") or badge_code,
-                    "order_mode": order_mode or existing_slot.get("order_mode") or "priority",
-                    "min_samples": int(
-                        min_samples
-                        if min_samples is not None
-                        else (existing_slot.get("min_samples") or (4 if slot_tf == "weekly" else 5))
-                    ),
-                    "max_cap": (
-                        (int(max_cap) if int(max_cap) > 0 else None)
-                        if max_cap is not None
-                        else existing_slot.get("max_cap")
-                    ),
-                    "steps": eff_steps,
-                }
-            all_chains = [updated_slot if c["id"] == chain_id else c for c in all_chains]
-            if slot_tf == "weekly":
-                weekly_active_id = chain_id
-            else:
-                daily_active_id = chain_id
-            normalized = self._normalize_and_order_chains(all_chains)
-            self._write_json_atomic(
-                self.chains_file,
-                {
-                    "schema_version": PRIORITY_CHAINS_SCHEMA_VERSION,
-                    "active_chain_id": daily_active_id,
-                    "active_weekly_chain_id": weekly_active_id,
-                    "chains": normalized,
-                },
-            )
-            return self.load_chains_state(timeframe=slot_tf)
-
-        # Updating an existing custom chain or appending a brand-new custom chain (+ فرمول جدید)
-        prefix = "custom-w" if tf == "weekly" else "custom"
-        cid = chain_id or f"{prefix}-{uuid.uuid4().hex[:6]}"
-        existing = next((c for c in all_chains if c["id"] == cid), None)
-        if existing:
-            if existing.get("locked_builtin"):
-                raise ValueError("فرمول پایه قفل است و قابل بازنویسی نمی‌باشد.")
-            eff_tf = "weekly" if str(existing.get("timeframe") or tf).lower() == "weekly" else "daily"
-            if name is not None:
-                existing["name"] = name
-            if method_badge is not None:
-                existing["method_badge"] = method_badge
-            if order_mode is not None:
-                existing["order_mode"] = order_mode
-            if min_samples is not None:
-                existing["min_samples"] = int(min_samples)
-            if max_cap is not None:
-                existing["max_cap"] = int(max_cap) if int(max_cap) > 0 else None
-            if steps is not None:
-                existing["steps"] = steps
-            tf = eff_tf
-        else:
-            same_tf_custom_count = sum(
-                1
-                for c in all_chains
-                if c.get("timeframe") == tf
-                and not c.get("locked_builtin")
-                and not c.get("is_discovery_slot")
-            )
-            next_disc_num = 3 + same_tf_custom_count
-            eff_steps = steps or []
-            preview_cols = [
-                str(s.get("col_key") or "").replace("ELE-", "")
-                for s in eff_steps
-                if s.get("col_key")
-            ][:4]
-            preview_str = (" · " + " ← ".join(preview_cols)) if preview_cols else ""
-            default_name = f"➕ فرمول کشف {next_disc_num}{preview_str}"
-            default_badge = f"W-DISC-{next_disc_num}" if tf == "weekly" else f"DISC-{next_disc_num}"
-            all_chains.append(
-                {
-                    "id": cid,
-                    "timeframe": tf,
-                    "locked_builtin": False,
-                    "is_discovery_slot": False,
-                    "is_empty": False,
-                    "slot_type": "custom",
-                    "name": name or default_name,
-                    "method_badge": method_badge or default_badge,
-                    "order_mode": order_mode or "priority",
-                    "min_samples": int(min_samples or (4 if tf == "weekly" else 5)),
-                    "max_cap": int(max_cap) if max_cap else None,
-                    "steps": eff_steps,
-                }
-            )
-
-        if tf == "weekly":
-            weekly_active_id = cid
-        else:
-            daily_active_id = cid
-
-        normalized = self._normalize_and_order_chains(all_chains)
-        self._write_json_atomic(
-            self.chains_file,
-            {
-                "schema_version": PRIORITY_CHAINS_SCHEMA_VERSION,
-                "active_chain_id": daily_active_id,
-                "active_weekly_chain_id": weekly_active_id,
-                "chains": normalized,
-            },
-        )
-        return self.load_chains_state(timeframe=tf)
 
 
